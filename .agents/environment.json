@@ -1,0 +1,3 @@
+{
+  "install": "if git rev-parse --is-shallow-repository 2>/dev/null | grep -qx true; then git fetch --unshallow --tags; fi && dotnet restore HermesProxy.sln && (touch \"$HOME/.bashrc\" && sed -i '/case \\$- in/,/esac/d' \"$HOME/.bashrc\" 2>/dev/null || true) && (grep -qxF 'export PATH=\"$HOME/.dotnet/tools:$PATH\"' \"$HOME/.bashrc\" || echo 'export PATH=\"$HOME/.dotnet/tools:$PATH\"' >> \"$HOME/.bashrc\") && dotnet tool update -g dotnet-coverage"
+}
