@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -16,6 +16,7 @@
  */
 
 using System;
+using System.Buffers.Binary;
 using System.Net.Sockets;
 using System.Collections.Generic;
 using System.Reflection;
@@ -377,19 +378,24 @@ namespace HermesProxy.World.Server
             int packetSize = data.Length;
             if (packetSize > 0x400 && _worldCrypt.IsInitialized)
             {
-                buffer.WriteInt32(packetSize + 2);
-                buffer.WriteUInt32(ZLib.adler32(ZLib.adler32(0x9827D8F1, BitConverter.GetBytes(opcode), 2), data, (uint)packetSize));
-
                 byte[] compressedData;
                 uint compressedSize = CompressPacket(data, opcode, out compressedData);
-                buffer.WriteUInt32(ZLib.adler32(0x9827D8F1, compressedData, compressedSize));
-                buffer.WriteBytes(compressedData, compressedSize);
+                if (compressedSize > 0)
+                {
+                    byte[] opcodeBytes = new byte[2];
+                    BinaryPrimitives.WriteUInt16LittleEndian(opcodeBytes, opcode);
 
-                packetSize = (int)(compressedSize + 12);
-                opcode = (ushort)ModernVersion.GetCurrentOpcode(Opcode.SMSG_COMPRESSED_PACKET);
-                System.Diagnostics.Trace.Assert(opcode != 0);
+                    buffer.WriteInt32(packetSize + 2);
+                    buffer.WriteUInt32(ZLib.adler32(ZLib.adler32(0x9827D8F1, opcodeBytes, 2), data, (uint)packetSize));
+                    buffer.WriteUInt32(ZLib.adler32(0x9827D8F1, compressedData, compressedSize));
+                    buffer.WriteBytes(compressedData, compressedSize);
 
-                data = buffer.GetData();
+                    packetSize = checked((int)(compressedSize + 12));
+                    opcode = (ushort)ModernVersion.GetCurrentOpcode(Opcode.SMSG_COMPRESSED_PACKET);
+                    System.Diagnostics.Trace.Assert(opcode != 0);
+
+                    data = buffer.GetData();
+                }
             }
 
             buffer = new ByteBuffer();
@@ -413,27 +419,65 @@ namespace HermesProxy.World.Server
 
         public uint CompressPacket(byte[] data, ushort opcode, out byte[] outData)
         {
-            byte[] uncompressedData = BitConverter.GetBytes(opcode).Combine(data);
+            return CompressPacketStream(_compressionStream, data, opcode, out outData);
+        }
 
-            uint bufferSize = ZLib.deflateBound(_compressionStream, (uint)data.Length);
-            outData = new byte[bufferSize];
-
-            _compressionStream.next_out = 0;
-            _compressionStream.avail_out = bufferSize;
-            _compressionStream.out_buf = outData;
-
-            _compressionStream.next_in = 0;
-            _compressionStream.avail_in = (uint)uncompressedData.Length;
-            _compressionStream.in_buf = uncompressedData;
-
-            int z_res = ZLib.deflate(_compressionStream, 2);
-            if (z_res != 0)
+        internal static uint CompressPacketStream(ZLib.z_stream compressionStream, byte[] data, ushort opcode, out byte[] outData)
+        {
+            if (compressionStream == null || data == null)
             {
-                Log.PrintNet(LogType.Error, LogNetDir.P2C, $"Can't compress packet data (zlib: deflate) Error code: {z_res} msg: {_compressionStream.msg}");
+                outData = Array.Empty<byte>();
                 return 0;
             }
 
-            return bufferSize - _compressionStream.avail_out;
+            byte[] uncompressedData = new byte[data.Length + 2];
+            BinaryPrimitives.WriteUInt16LittleEndian(uncompressedData.AsSpan(0, 2), opcode);
+            Buffer.BlockCopy(data, 0, uncompressedData, 2, data.Length);
+
+            // Include the 2-byte opcode in deflateBound and add headroom for Z_SYNC_FLUSH's 5-byte stored block.
+            uint bound = ZLib.deflateBound(compressionStream, (uint)uncompressedData.Length);
+            long initialSize = (long)bound + 16;
+            if (initialSize > int.MaxValue)
+            {
+                outData = Array.Empty<byte>();
+                return 0;
+            }
+
+            outData = new byte[(int)initialSize];
+
+            compressionStream.in_buf = uncompressedData;
+            compressionStream.next_in = 0;
+            compressionStream.avail_in = (uint)uncompressedData.Length;
+
+            int totalWritten = 0;
+            while (true)
+            {
+                compressionStream.out_buf = outData;
+                compressionStream.next_out = totalWritten;
+                compressionStream.avail_out = (uint)(outData.Length - totalWritten);
+
+                int z_res = ZLib.deflate(compressionStream, ZLib.Z_SYNC_FLUSH);
+                if (z_res != ZLib.Z_OK)
+                {
+                    Log.PrintNet(LogType.Error, LogNetDir.P2C, $"Can't compress packet data (zlib: deflate) Error code: {z_res} msg: {compressionStream.msg}");
+                    outData = Array.Empty<byte>();
+                    return 0;
+                }
+
+                totalWritten = compressionStream.next_out;
+                if (compressionStream.avail_in == 0 && compressionStream.avail_out > 0)
+                    break;
+
+                int grow = Math.Max(outData.Length, 1024);
+                if (outData.Length > int.MaxValue - grow)
+                {
+                    outData = Array.Empty<byte>();
+                    return 0;
+                }
+                Array.Resize(ref outData, outData.Length + grow);
+            }
+
+            return (uint)totalWritten;
         }
 
         public override bool Update()
@@ -500,19 +544,19 @@ namespace HermesProxy.World.Server
                 return;
             }
 
-            Sha256 keyData = new();
+            using Sha256 keyData = new();
             keyData.Finish(GetSession().SessionKey);
 
-            HmacSha256 sessionKeyHmac = new(keyData.Digest);
+            using HmacSha256 sessionKeyHmac = new(keyData.Digest);
             sessionKeyHmac.Process(_serverChallenge, 16);
             sessionKeyHmac.Process(authSession.LocalChallenge, authSession.LocalChallenge.Count);
             sessionKeyHmac.Finish(SessionKeySeed, 16);
 
             _sessionKey = new byte[40];
-            var sessionKeyGenerator = new SessionKeyGenerator(sessionKeyHmac.Digest, 32);
+            using var sessionKeyGenerator = new SessionKeyGenerator(sessionKeyHmac.Digest, 32);
             sessionKeyGenerator.Generate(_sessionKey, 40);
 
-            HmacSha256 encryptKeyGen = new(_sessionKey);
+            using HmacSha256 encryptKeyGen = new(_sessionKey);
             encryptKeyGen.Process(authSession.LocalChallenge, authSession.LocalChallenge.Count);
             encryptKeyGen.Process(_serverChallenge, 16);
             encryptKeyGen.Finish(EncryptionKeySeed, 16);
@@ -549,7 +593,7 @@ namespace HermesProxy.World.Server
 
             bool MatchesSeed(byte[] seed)
             {
-                Sha256 digestKeyHash = new();
+                using Sha256 digestKeyHash = new();
                 digestKeyHash.Process(sessionKey, sessionKey.Length);
                 digestKeyHash.Finish(seed);
                 using HmacSha256 hmac = new(digestKeyHash.Digest);
@@ -609,20 +653,24 @@ namespace HermesProxy.World.Server
             string login = GetSession().AccountInfo.Login;
             _sessionKey = GetSession().SessionKey;
 
-            HmacSha256 hmac = new(_sessionKey);
-            hmac.Process(BitConverter.GetBytes(authSession.Key), 8);
+            using HmacSha256 hmac = new(_sessionKey);
+            byte[] keyBytes = new byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(keyBytes, authSession.Key);
+            hmac.Process(keyBytes, 8);
             hmac.Process(authSession.LocalChallenge, authSession.LocalChallenge.Length);
             hmac.Process(_serverChallenge, 16);
             hmac.Finish(ContinuedSessionSeed, 16);
 
-            if (!hmac.Digest.Compare(authSession.Digest))
+            const int continuedDigestSize = 24;
+            if (authSession.Digest == null || authSession.Digest.Length != continuedDigestSize ||
+                !CryptographicOperations.FixedTimeEquals(hmac.Digest.AsSpan(0, continuedDigestSize), authSession.Digest))
             {
                 Log.Print(LogType.Error, $"WorldSocket.HandleAuthContinuedSession: Authentication failed for account: {accountId} ('{login}') address: {GetRemoteIpAddress()}");
                 CloseSocket();
                 return;
             }
 
-            HmacSha256 encryptKeyGen = new(_sessionKey);
+            using HmacSha256 encryptKeyGen = new(_sessionKey);
             encryptKeyGen.Process(authSession.LocalChallenge, authSession.LocalChallenge.Length);
             encryptKeyGen.Process(_serverChallenge, 16);
             encryptKeyGen.Finish(EncryptionKeySeed, 16);
@@ -641,7 +689,7 @@ namespace HermesProxy.World.Server
             
             _instanceConnectKey.AccountId = GetSession().AccountInfo.Id;
             _instanceConnectKey.connectionType = ConnectionType.Instance;
-            _instanceConnectKey.Key = RandomHelper.URand(0, 0x7FFFFFFF);
+            _instanceConnectKey.Key = (uint)RandomNumberGenerator.GetInt32(0, int.MaxValue);
 
             BnetSessionTicketStorage.AddNewSessionByKey(_instanceConnectKey.Raw, GetSession());
 

@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
@@ -543,7 +543,7 @@ namespace HermesProxy.World.Client
             if (response.Name.Length == 0)
             {
                 response.Allow = false;
-                packet.ReadBytes(7); // 0s
+                packet.ReadToEnd(); // Trailing zero fields vary by legacy build (4-5 bytes on 1.12.1/2.4.3)
                 return;
             }
 

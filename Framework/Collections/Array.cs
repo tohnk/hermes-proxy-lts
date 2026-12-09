@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -25,6 +25,8 @@ namespace System.Collections.Generic
 
         public Array(int size) : base(size)
         {
+            if (size < 0)
+                throw new ArgumentOutOfRangeException(nameof(size));
             _limit = size;
         }
 
@@ -35,13 +37,18 @@ namespace System.Collections.Generic
 
         public Array(int size, T defaultFillValue) : base(size)
         {
+            if (size < 0)
+                throw new ArgumentOutOfRangeException(nameof(size));
             _limit = size;
             Fill(defaultFillValue);
         }
 
         public void Fill(T value)
         {
-            for (var i = 0; i < _limit; ++i)
+            for (var i = 0; i < Count; ++i)
+                base[i] = value;
+
+            for (var i = Count; i < _limit; ++i)
                 Add(value);
         }
 
@@ -53,10 +60,15 @@ namespace System.Collections.Generic
             }
             set
             {
+                if (index < 0)
+                    throw new ArgumentOutOfRangeException(nameof(index));
+                if (index >= _limit)
+                    throw new InternalBufferOverflowException($"Attempted to read more array elements from packet {index + 1} than allowed {_limit}");
+
                 if (index >= Count)
                 {
                     if (Count >= _limit)
-                        throw new InternalBufferOverflowException("Attempted to read more array elements from packet " + Count + 1 + " than allowed " + _limit);
+                        throw new InternalBufferOverflowException($"Attempted to read more array elements from packet {Count + 1} than allowed {_limit}");
 
                     Insert(index, value);
                 }

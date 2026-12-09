@@ -1,4 +1,4 @@
-﻿// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
+// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
 // Licensed under the GNU GENERAL PUBLIC LICENSE. See LICENSE file in the project root for full license information.
 
 using Bgs.Protocol;
@@ -83,6 +83,9 @@ namespace BNetServer.Services
             if (identity != null)
             {
                 var realmListTicketIdentity = Json.CreateObject<RealmListTicketIdentity>(identity.BlobValue.ToStringUtf8(), true);
+                if (realmListTicketIdentity == null)
+                    return BattlenetRpcErrorCode.UtilServerInvalidIdentityArgs;
+
                 var gameAccount = GetSession().AccountInfo.GameAccounts.LookupByKey(realmListTicketIdentity.GameAccountId);
                 if (gameAccount != null)
                     GetSession().GameAccountInfo = gameAccount;
@@ -100,10 +103,14 @@ namespace BNetServer.Services
             if (clientInfo != null)
             {
                 var realmListTicketClientInformation = Json.CreateObject<RealmListTicketClientInformation>(clientInfo.BlobValue.ToStringUtf8(), true);
-                clientInfoOk = true;
+                var secret = realmListTicketClientInformation?.Info?.Secret;
+                if (secret != null)
+                {
+                    clientInfoOk = true;
 
-                for (var i = 0; i < Math.Min(_clientSecret.Length, realmListTicketClientInformation.Info.Secret.Count); i++)
-                    _clientSecret[i] = (byte)realmListTicketClientInformation.Info.Secret[i];
+                    for (var i = 0; i < Math.Min(_clientSecret.Length, secret.Count); i++)
+                        _clientSecret[i] = (byte)secret[i];
+                }
             }
 
             if (!clientInfoOk)

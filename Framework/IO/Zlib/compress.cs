@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -16,9 +16,9 @@
  */
 
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.IO.Compression;
-using System.Linq;
 
 namespace Framework.IO
 {
@@ -26,19 +26,21 @@ namespace Framework.IO
     {
         public static byte[] Compress(byte[] data)
         {
-            ByteBuffer buffer = new ByteBuffer();
+            using ByteBuffer buffer = new ByteBuffer();
             buffer.WriteUInt8(0x78);
             buffer.WriteUInt8(0x9c);
 
             uint adler32 = ZLib.adler32(1, data, (uint)data.Length);// Adler32(1, data, (uint)data.Length);
-            var ms = new MemoryStream();
+            using var ms = new MemoryStream();
             using (var deflateStream = new DeflateStream(ms, CompressionMode.Compress))
             {
                 deflateStream.Write(data, 0, data.Length);
                 deflateStream.Flush();
             }
             buffer.WriteBytes(ms.ToArray());
-            buffer.WriteBytes(Enumerable.Reverse(BitConverter.GetBytes(adler32)).ToArray());
+            byte[] trailer = new byte[sizeof(uint)];
+            BinaryPrimitives.WriteUInt32BigEndian(trailer, adler32);
+            buffer.WriteBytes(trailer);
 
             return buffer.GetData();
         }

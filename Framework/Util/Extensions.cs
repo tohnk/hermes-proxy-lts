@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -21,6 +21,7 @@ using System.Linq;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Runtime.CompilerServices;
@@ -59,6 +60,11 @@ namespace System
         /// </summary>
         public static BigInteger ToBigInteger(this byte[] array)
         {
+            if (array == null)
+                throw new ArgumentNullException(nameof(array));
+            if (array.Length == 0)
+                return BigInteger.Zero;
+
             byte[] temp;
             if ((array[array.Length - 1] & 0x80) == 0x80)
             {
@@ -78,7 +84,7 @@ namespace System
         public static byte[] ToCleanByteArray(this BigInteger b)
         {
             byte[] array = b.ToByteArray();
-            if (array[array.Length - 1] != 0)
+            if (array.Length <= 1 || array[array.Length - 1] != 0)
                 return array;
 
             byte[] temp = new byte[array.Length - 1];
@@ -130,6 +136,26 @@ namespace System
             return result;
         }
 
+        static ulong ToBitMask(IConvertible convertible)
+        {
+            if (convertible == null)
+                throw new ArgumentNullException(nameof(convertible));
+
+            switch (convertible.GetTypeCode())
+            {
+                case TypeCode.SByte:
+                    return unchecked((byte)convertible.ToSByte(null));
+                case TypeCode.Int16:
+                    return unchecked((ushort)convertible.ToInt16(null));
+                case TypeCode.Int32:
+                    return unchecked((uint)convertible.ToInt32(null));
+                case TypeCode.Int64:
+                    return unchecked((ulong)convertible.ToInt64(null));
+                default:
+                    return convertible.ToUInt64(null);
+            }
+        }
+
         /// <summary>
         /// Returns true if flag exists in value (&)
         /// </summary>
@@ -138,8 +164,8 @@ namespace System
         /// <returns>A boolean</returns>
         public static bool HasAnyFlag(this IConvertible value, IConvertible flag)
         {
-            var uFlag = flag.ToUInt64(null);
-            var uThis = value.ToUInt64(null);
+            var uFlag = ToBitMask(flag);
+            var uThis = ToBitMask(value);
 
             return (uThis & uFlag) != 0;
         }
@@ -152,38 +178,23 @@ namespace System
                 return byteArray.Aggregate("", (current, b) => current + b.ToString("X2"));
         }
 
-        static uint LeftRotate(this uint value, int shiftCount)
-        {
-            return (value << shiftCount) | (value >> (0x20 - shiftCount));
-        }
-
         public static byte[] GenerateRandomKey(this byte[] s, int length)
         {
-            var random = new Random((int)((uint)(Guid.NewGuid().GetHashCode() ^ 1 >> 89 << 2 ^ 42)).LeftRotate(13));
-            var key = new byte[length];
+            if (length < 0)
+                throw new ArgumentOutOfRangeException(nameof(length));
 
-            for (int i = 0; i < length; i++)
-            {
-                int randValue;
-
-                do
-                {
-                    randValue = (int)((uint)random.Next(0xFF)).LeftRotate(1) ^ i;
-                } while (randValue > 0xFF && randValue <= 0);
-
-                key[i] = (byte)randValue;
-            }
-
-            return key;
+            return RandomNumberGenerator.GetBytes(length);
         }
 
         public static bool Compare(this byte[] b, byte[] b2)
         {
-            for (int i = 0; i < b2.Length; i++)
-                if (b[i] != b2[i])
-                    return false;
+            if (b == null || b2 == null)
+                return b == b2;
 
-            return true;
+            if (b.Length != b2.Length)
+                return false;
+
+            return CryptographicOperations.FixedTimeEquals(b, b2);
         }
 
         public static byte[] Combine(this byte[] data, params byte[][] pData)
@@ -282,17 +293,33 @@ namespace System
         }
 #endif
 
-        public static T CastFlags<T> (this Enum input) where T : struct, Enum
+        public static T CastFlags<T>(this Enum input) where T : struct, Enum
         {
-            uint result = 0;
+            ulong result = 0;
             foreach (Enum value in Enum.GetValues(input.GetType()))
             {
-                if (input.HasFlag(value) && Enum.IsDefined(typeof(T), value.ToString()))
+                if (input.HasFlag(value))
                 {
-                    result |= (uint)Enum.Parse(typeof(T), value.ToString());
+                    string name = value.ToString();
+                    if (Enum.IsDefined(typeof(T), name))
+                        result |= ToBitMask((Enum)Enum.Parse(typeof(T), name));
                 }
             }
-            return (T)(object)result;
+
+            Type underlying = Enum.GetUnderlyingType(typeof(T));
+            object typed = Type.GetTypeCode(underlying) switch
+            {
+                TypeCode.Byte => unchecked((byte)result),
+                TypeCode.SByte => unchecked((sbyte)result),
+                TypeCode.Int16 => unchecked((short)result),
+                TypeCode.UInt16 => unchecked((ushort)result),
+                TypeCode.Int32 => unchecked((int)result),
+                TypeCode.UInt32 => unchecked((uint)result),
+                TypeCode.Int64 => unchecked((long)result),
+                TypeCode.UInt64 => result,
+                _ => throw new NotSupportedException($"Unsupported enum underlying type {underlying}.")
+            };
+            return (T)Enum.ToObject(typeof(T), typed);
         }
 
         #region Strings
@@ -440,30 +467,48 @@ namespace System
             return new string(reader.ReadChars(count));
         }
 
-        public static T[] ReadArray<T>(this BinaryReader reader, uint size) where T : struct
+        public static T[] ReadArray<T>(this BinaryReader reader, uint size) where T : unmanaged
         {
-            int numBytes = Unsafe.SizeOf<T>() * (int)size;
+            if (reader == null)
+                throw new ArgumentNullException(nameof(reader));
 
-            byte[] source = reader.ReadBytes(numBytes);
+            if (size == 0)
+                return Array.Empty<T>();
 
-            T[] result = new T[source.Length / Unsafe.SizeOf<T>()];
+            int elemSize = Unsafe.SizeOf<T>();
+            long totalBytesLong = (long)elemSize * size;
+            if (totalBytesLong > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(size), "Requested array byte length exceeds maximum readable size.");
 
-            if (source.Length > 0)
+            int numBytes = (int)totalBytesLong;
+            if (reader.BaseStream.CanSeek)
             {
-                unsafe
-                {
-                    Unsafe.CopyBlockUnaligned(Unsafe.AsPointer(ref result[0]), Unsafe.AsPointer(ref source[0]), (uint)source.Length);
-                }
+                long remaining = Math.Max(0L, reader.BaseStream.Length - reader.BaseStream.Position);
+                if (numBytes > remaining)
+                    numBytes = (int)remaining;
             }
 
+            byte[] source = reader.ReadBytes(numBytes);
+            int elemCount = source.Length / elemSize;
+            if (elemCount == 0)
+                return Array.Empty<T>();
+
+            T[] result = new T[elemCount];
+            source.AsSpan(0, elemCount * elemSize).CopyTo(MemoryMarshal.AsBytes(result.AsSpan()));
             return result;
         }
 
-        public static T Read<T>(this BinaryReader reader) where T : struct
+        public static T Read<T>(this BinaryReader reader) where T : unmanaged
         {
-            byte[] result = reader.ReadBytes(Unsafe.SizeOf<T>());
+            if (reader == null)
+                throw new ArgumentNullException(nameof(reader));
 
-            return Unsafe.ReadUnaligned<T>(ref result[0]);
+            int numBytes = Unsafe.SizeOf<T>();
+            byte[] result = reader.ReadBytes(numBytes);
+            if (result.Length < numBytes)
+                throw new EndOfStreamException($"Expected {numBytes} bytes for {typeof(T).Name}, but read {result.Length} bytes.");
+
+            return MemoryMarshal.Read<T>(result);
         }
         #endregion
     }

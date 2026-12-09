@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * Copyright (C) 2012-2014 Arctium Emulation <http://arctium.org>
  * 
@@ -22,16 +22,17 @@ using System.Text;
 
 namespace Framework.Cryptography
 {
-    public class Sha256
+    public class Sha256 : IDisposable
     {
         public Sha256()
         {
-            sha = new SHA256Managed();
+            sha = SHA256.Create();
             sha.Initialize();
         }
 
         public void Process(byte[] data, int length)
         {
+            ArgumentNullException.ThrowIfNull(data);
             sha.TransformBlock(data, 0, length, data, 0);
         }
 
@@ -44,6 +45,7 @@ namespace Framework.Cryptography
 
         public void Process(string data)
         {
+            ArgumentNullException.ThrowIfNull(data);
             var bytes = Encoding.UTF8.GetBytes(data);
 
             sha.TransformBlock(bytes, 0, bytes.Length, bytes, 0);
@@ -51,6 +53,7 @@ namespace Framework.Cryptography
 
         public void Finish(byte[] data)
         {
+            ArgumentNullException.ThrowIfNull(data);
             sha.TransformFinalBlock(data, 0, data.Length);
 
             Digest = sha.Hash;
@@ -58,21 +61,30 @@ namespace Framework.Cryptography
 
         public void Finish(byte[] data, int offset, int length)
         {
+            ArgumentNullException.ThrowIfNull(data);
             sha.TransformFinalBlock(data, offset, length);
 
             Digest = sha.Hash;
+        }
+
+        public void Dispose()
+        {
+            sha?.Dispose();
         }
 
         SHA256 sha;
         public byte[] Digest { get; private set; }
     }
 
+    // Protocol-mandated legacy WoW HMAC-SHA1 helper.
+#pragma warning disable CA5350
     public class HmacHash : HMACSHA1
     {
-        public HmacHash(byte[] key) : base(key, true)
+        public HmacHash(byte[] key) : base(key)
         {
             Initialize();
         }
+#pragma warning restore CA5350
 
         public void Process(byte[] data, int length)
         {

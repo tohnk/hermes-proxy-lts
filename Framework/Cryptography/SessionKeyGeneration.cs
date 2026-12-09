@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -15,29 +15,46 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+using System;
 using System.Security.Cryptography;
 
 namespace Framework.Cryptography
 {
-    public class SessionKeyGenerator
+    public class SessionKeyGenerator : IDisposable
     {
         public SessionKeyGenerator(byte[] buff, int size)
         {
+            ArgumentNullException.ThrowIfNull(buff);
+            if (size < 0 || size > buff.Length)
+                throw new ArgumentOutOfRangeException(nameof(size));
+
             int halfSize = size / 2;
 
             sh = SHA256.Create();
-            sh.TransformFinalBlock(buff, 0, halfSize);
-            o1 = sh.Hash;
+            try
+            {
+                sh.TransformFinalBlock(buff, 0, halfSize);
+                o1 = sh.Hash;
 
-            sh.Initialize();
-            sh.TransformFinalBlock(buff, halfSize, size - halfSize);
-            o2 = sh.Hash;
+                sh.Initialize();
+                sh.TransformFinalBlock(buff, halfSize, size - halfSize);
+                o2 = sh.Hash;
 
-            FillUp();
+                FillUp();
+            }
+            catch
+            {
+                sh.Dispose();
+                throw;
+            }
         }
 
         public void Generate(byte[] buf, uint sz)
         {
+            ArgumentNullException.ThrowIfNull(buf);
+            if (sz > (uint)buf.Length)
+                throw new ArgumentOutOfRangeException(nameof(sz), "Requested byte count exceeds destination buffer length.");
+
             for (uint i = 0; i < sz; ++i)
             {
                 if (taken == 32)
@@ -46,6 +63,11 @@ namespace Framework.Cryptography
                 buf[i] = o0[taken];
                 taken++;
             }
+        }
+
+        public void Dispose()
+        {
+            sh?.Dispose();
         }
 
         void FillUp()

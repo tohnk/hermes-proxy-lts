@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -19,6 +19,7 @@ using Framework.IO;
 using Framework.Constants;
 using Framework.Cryptography;
 using System;
+using System.Buffers.Binary;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Client;
 using System.Collections.Generic;
@@ -52,12 +53,8 @@ namespace HermesProxy.World
             if (!Framework.Settings.PacketsLog)
                 return;
 
-            if (sniffFile == null)
-            {
-                sniffFile = new SniffFile("modern", (ushort)Framework.Settings.ClientBuild);
-                sniffFile.WriteHeader();
-            }
-            sniffFile.WritePacket(GetOpcode(), true, _worldPacket.GetData());
+            SniffFile target = SniffFile.EnsureCreated(ref sniffFile, "modern", (ushort)Framework.Settings.ClientBuild);
+            target.WritePacket(GetOpcode(), true, _worldPacket.GetData());
         }
 
         protected WorldPacket _worldPacket;
@@ -108,12 +105,12 @@ namespace HermesProxy.World
             if (!Framework.Settings.PacketsLog)
                 return;
 
-            if (sniffFile == null)
-            {
-                sniffFile = new SniffFile("modern", (ushort)Framework.Settings.ClientBuild);
-                sniffFile.WriteHeader();
-            }
-            sniffFile.WritePacket(GetOpcode(), false, GetData());
+            byte[] data = GetData();
+            if (data == null)
+                return;
+
+            SniffFile target = SniffFile.EnsureCreated(ref sniffFile, "modern", (ushort)Framework.Settings.ClientBuild);
+            target.WritePacket(GetOpcode(), false, data);
         }
 
         public abstract void Write();
@@ -124,7 +121,7 @@ namespace HermesProxy.World
                 return;
 
             Write();
-
+            _worldPacket.FlushBits();
             buffer = _worldPacket.GetData();
             _worldPacket.Dispose();
         }
@@ -138,6 +135,8 @@ namespace HermesProxy.World
 
     public class WorldPacket : ByteBuffer
     {
+        public const int MaxInflatedPacketSize = 16 * 1024 * 1024; // 16 MiB
+
         public WorldPacket(uint opcode = 0)
         {
             this.opcode = opcode;
@@ -157,6 +156,10 @@ namespace HermesProxy.World
 
         public WorldPacket(byte[] data) : base(data)
         {
+            ArgumentNullException.ThrowIfNull(data);
+            if (data.Length < sizeof(ushort))
+                throw new EndOfStreamException($"WorldPacket requires at least {sizeof(ushort)} opcode bytes, got {data.Length}.");
+
             opcode = ReadUInt16();
         }
 
@@ -214,13 +217,32 @@ namespace HermesProxy.World
 
         public WorldPacket Inflate(int inflatedSize)
         {
-            var newarr = new byte[inflatedSize];
+            if (inflatedSize <= 0 || inflatedSize > MaxInflatedPacketSize)
+                throw new InvalidDataException($"Invalid inflated packet size: {inflatedSize}.");
+
             using var input = new MemoryStream(ReadToEnd());
             using var stream = new ZLibStream(input, CompressionMode.Decompress);
-            stream.ReadExactly(newarr);
+
+            using var output = new MemoryStream(Math.Min(inflatedSize, 65536));
+            byte[] chunk = new byte[Math.Min(inflatedSize, 16384)];
+            int totalRead = 0;
+            while (totalRead < inflatedSize)
+            {
+                int toRead = Math.Min(chunk.Length, inflatedSize - totalRead);
+                int read = stream.Read(chunk, 0, toRead);
+                if (read == 0)
+                    throw new EndOfStreamException($"Compressed packet truncated: expected {inflatedSize} bytes, got {totalRead}.");
+
+                output.Write(chunk, 0, read);
+                totalRead += read;
+            }
+
+            // Force ZLibStream to consume EOF and verify the Adler-32 trailer; reject trailing payload bytes.
+            if (stream.Read(chunk, 0, 1) != 0)
+                throw new InvalidDataException($"Compressed packet exceeded declared inflated size {inflatedSize}.");
 
             // Cannot use "using" here
-            var pkt = new WorldPacket(GetOpcode(), newarr);
+            var pkt = new WorldPacket(GetOpcode(), output.ToArray());
             pkt.SetReceiveTime(GetReceivedTime());
             return pkt;
         }
@@ -310,12 +332,17 @@ namespace HermesProxy.World
 
     public class PacketHeader
     {
+        public const int HeaderBytes = sizeof(int) + WorldCrypt.TagSize;
         public int Size;
         public byte[] Tag = new byte[WorldCrypt.TagSize];
 
         public void Read(byte[] buffer)
         {
-            Size = BitConverter.ToInt32(buffer, 0);
+            ArgumentNullException.ThrowIfNull(buffer);
+            if (buffer.Length < HeaderBytes)
+                throw new ArgumentException($"PacketHeader requires at least {HeaderBytes} bytes, got {buffer.Length}.", nameof(buffer));
+
+            Size = BinaryPrimitives.ReadInt32LittleEndian(buffer);
             Buffer.BlockCopy(buffer, 4, Tag, 0, WorldCrypt.TagSize);
         }
 
@@ -325,7 +352,7 @@ namespace HermesProxy.World
             byteBuffer.WriteBytes(Tag, WorldCrypt.TagSize);
         }
 
-        public bool IsValidSize() { return Size < 0x40000; }
+        public bool IsValidSize() { return Size >= sizeof(ushort) && Size < 0x40000; }
     }
 
     public class LegacyServerPacketHeader
@@ -335,12 +362,18 @@ namespace HermesProxy.World
         public ushort Opcode;
         public void Read(byte[] buffer)
         {
-            Size = Framework.Util.NetworkUtility.EndianConvert(BitConverter.ToUInt16(buffer, 0));
-            Opcode = BitConverter.ToUInt16(buffer, sizeof(ushort));
+            ArgumentNullException.ThrowIfNull(buffer);
+            if (buffer.Length < StructSize)
+                throw new ArgumentException($"LegacyServerPacketHeader requires at least {StructSize} bytes.", nameof(buffer));
+
+            Size = BinaryPrimitives.ReadUInt16BigEndian(buffer);
+            Opcode = BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(sizeof(ushort)));
         }
         public void Write(ByteBuffer byteBuffer)
         {
-            byteBuffer.WriteUInt16(Size);
+            byte[] sizeBytes = new byte[sizeof(ushort)];
+            BinaryPrimitives.WriteUInt16BigEndian(sizeBytes, Size);
+            byteBuffer.WriteBytes(sizeBytes);
             byteBuffer.WriteUInt16(Opcode);
         }
     };
@@ -352,12 +385,18 @@ namespace HermesProxy.World
         public uint Opcode;
         public void Read(byte[] buffer)
         {
-            Size = BitConverter.ToUInt16(buffer, 0);
-            Opcode = BitConverter.ToUInt32(buffer, sizeof(ushort));
+            ArgumentNullException.ThrowIfNull(buffer);
+            if (buffer.Length < StructSize)
+                throw new ArgumentException($"LegacyClientPacketHeader requires at least {StructSize} bytes.", nameof(buffer));
+
+            Size = BinaryPrimitives.ReadUInt16BigEndian(buffer);
+            Opcode = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(sizeof(ushort)));
         }
         public void Write(ByteBuffer byteBuffer)
         {
-            byteBuffer.WriteUInt16(Framework.Util.NetworkUtility.EndianConvert(Size));
+            byte[] sizeBytes = new byte[sizeof(ushort)];
+            BinaryPrimitives.WriteUInt16BigEndian(sizeBytes, Size);
+            byteBuffer.WriteBytes(sizeBytes);
             byteBuffer.WriteUInt32(Opcode);
         }
     };
