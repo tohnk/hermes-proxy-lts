@@ -119,6 +119,7 @@ namespace HermesProxy.World.Client
                     }
                     case BattleGroundStatus.InProgress:
                     {
+                        GetSession().GameState.ActiveBattleFieldQueueSlot = hdr.Ticket.Id;
                         BattlefieldStatusActive active = new BattlefieldStatusActive();
                         active.Hdr = hdr;
                         active.Mapid = mapId;
@@ -168,6 +169,8 @@ namespace HermesProxy.World.Client
                 failed.BattlefieldListId = GameData.GetBattlegroundIdFromMapId(queuedMapId);
                 SendPacketToClient(failed);
                 GetSession().GameState.BattleFieldQueueTimes.TryRemove(hdr.Ticket.Id, out _);
+                if (GetSession().GameState.ActiveBattleFieldQueueSlot == hdr.Ticket.Id)
+                    GetSession().GameState.ActiveBattleFieldQueueSlot = 0;
             }
             GetSession().GameState.StoreBattleFieldQueueType(hdr.Ticket.Id, mapId);
         }
@@ -189,6 +192,7 @@ namespace HermesProxy.World.Client
             if (battlefieldListId != 0)
             {
                 hdr.BattlefieldListIDs.Add(battlefieldListId);
+                GetSession().GameState.StoreBattleFieldQueueArenaSize(hdr.Ticket.Id, hdr.ArenaTeamSize);
 
                 if (LegacyVersion.AddedInVersion(ClientVersionBuild.V3_3_3_11685))
                 {
@@ -223,6 +227,7 @@ namespace HermesProxy.World.Client
                     }
                     case BattleGroundStatus.InProgress:
                     {
+                        GetSession().GameState.ActiveBattleFieldQueueSlot = hdr.Ticket.Id;
                         BattlefieldStatusActive active = new BattlefieldStatusActive();
                         active.Hdr = hdr;
                         active.Mapid = packet.ReadUInt32();
@@ -255,6 +260,9 @@ namespace HermesProxy.World.Client
                 failed.BattlefieldListId = GetSession().GameState.GetBattleFieldQueueType(hdr.Ticket.Id);
                 SendPacketToClient(failed);
                 GetSession().GameState.BattleFieldQueueTimes.TryRemove(hdr.Ticket.Id, out _);
+                GetSession().GameState.BattleFieldQueueArenaSizes.TryRemove(hdr.Ticket.Id, out _);
+                if (GetSession().GameState.ActiveBattleFieldQueueSlot == hdr.Ticket.Id)
+                    GetSession().GameState.ActiveBattleFieldQueueSlot = 0;
             }
             GetSession().GameState.StoreBattleFieldQueueType(hdr.Ticket.Id, battlefieldListId);
         }

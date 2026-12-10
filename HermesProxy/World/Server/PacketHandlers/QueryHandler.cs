@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using HermesProxy.World;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -25,6 +25,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_QUERY_CREATURE)]
         void HandleQueryCreature(QueryCreature queryCreature)
         {
+            if (queryCreature.CreatureID == 0 || queryCreature.CreatureID > 0x00FFFFFF)
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_QUERY_CREATURE);
             packet.WriteUInt32(queryCreature.CreatureID);
             packet.WriteGuid(new WowGuid64(HighGuidTypeLegacy.Creature, queryCreature.CreatureID, 1));

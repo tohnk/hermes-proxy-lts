@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -21,6 +21,7 @@ using Framework.GameMath;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using System.Collections.Generic;
+using System.IO;
 
 namespace HermesProxy.World.Server.Packets
 {
@@ -439,11 +440,15 @@ namespace HermesProxy.World.Server.Packets
             var itemModListCount = data.ReadBits<uint>(6);
             data.ResetBitPos();
 
+            if (itemModListCount > (uint)Values.GetLimit())
+                throw new InvalidDataException($"ItemModList count {itemModListCount} exceeds limit {Values.GetLimit()}.");
+
+            Values.Clear();
             for (var i = 0; i < itemModListCount; ++i)
             {
                 var itemMod = new ItemMod();
                 itemMod.Read(data);
-                Values[i] = itemMod;
+                Values.Add(itemMod);
             }
         }
 

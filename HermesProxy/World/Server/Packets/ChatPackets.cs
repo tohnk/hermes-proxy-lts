@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -21,7 +21,9 @@ using Framework.GameMath;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 
 namespace HermesProxy.World.Server.Packets
@@ -321,19 +323,18 @@ namespace HermesProxy.World.Server.Packets
             if (!TargetGUID.IsEmpty())
                 TargetVirtualAddress = globalSession.RealmId.GetAddress();
         }
-        public static bool CheckAddonPrefix(HashSet<string> registeredPrefixes, ref uint language, ref string text, ref string addonPrefix)
+        public static bool CheckAddonPrefix(ConcurrentDictionary<string, byte> registeredPrefixes, ref uint language, ref string text, ref string addonPrefix)
         {
             if (language == (uint)Language.Addon)
             {
                 language = (uint)Language.AddonBfA;
-                char tab = '\t';
-                if (text.Contains(tab))
+                int tabIndex = text.IndexOf('\t');
+                if (tabIndex >= 0)
                 {
-                    string[] parts = text.Split(tab);
-                    addonPrefix = parts[0];
-                    text = string.Join(" ", parts.Skip(1).ToList());
+                    addonPrefix = text.Substring(0, tabIndex);
+                    text = text.Substring(tabIndex + 1);
 
-                    if (!registeredPrefixes.Contains(addonPrefix))
+                    if (!registeredPrefixes.ContainsKey(addonPrefix))
                         return false;
                 }
                 else
@@ -430,6 +431,8 @@ namespace HermesProxy.World.Server.Packets
     {
         public CTextEmote(WorldPacket packet) : base(packet) { }
 
+        private const uint MaxSpellVisualKitCount = 256;
+
         public override void Read()
         {
             Target = _worldPacket.ReadPackedGuid128();
@@ -438,9 +441,14 @@ namespace HermesProxy.World.Server.Packets
 
             if (ModernVersion.AddedInVersion(9, 0, 5, 1, 14, 0, 2, 5, 1))
             {
-                SpellVisualKitIDs = new uint[_worldPacket.ReadUInt32()];
+                uint count = _worldPacket.ReadUInt32();
+                int variationBytes = ModernVersion.AddedInVersion(9, 2, 0, 1, 14, 2, 2, 5, 3) ? sizeof(int) : 0;
+                if (count > MaxSpellVisualKitCount || (long)count * sizeof(uint) + variationBytes > _worldPacket.GetRemainingBytes())
+                    throw new InvalidDataException($"CTextEmote SpellVisualKitIDs count {count} exceeds bounds.");
+
                 if (ModernVersion.AddedInVersion(9, 2, 0, 1, 14, 2, 2, 5, 3))
                     SequenceVariation = _worldPacket.ReadInt32();
+                SpellVisualKitIDs = new uint[count];
                 for (var i = 0; i < SpellVisualKitIDs.Length; ++i)
                     SpellVisualKitIDs[i] = _worldPacket.ReadUInt32();
             }

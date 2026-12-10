@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -70,6 +70,7 @@ namespace HermesProxy.World.Client
             contacts.Flags = (SocialFlag)packet.ReadUInt32();
             var count = packet.ReadUInt32();
 
+            HashSet<WowGuid128> ignoredPlayers = contacts.Flags.HasAnyFlag(SocialFlag.Ignored) ? new() : null;
             for (var i = 0; i < count; i++)
             {
                 ContactInfo contact = new ContactInfo();
@@ -90,7 +91,12 @@ namespace HermesProxy.World.Client
                     }
                 }
                 contacts.Contacts.Add(contact);
+                if (ignoredPlayers != null && contact.TypeFlags.HasAnyFlag(SocialFlag.Ignored))
+                    ignoredPlayers.Add(contact.Guid);
             }
+
+            if (ignoredPlayers != null)
+                Session.GameState.IgnoredPlayers = ignoredPlayers;
 
             SendPacketToClient(contacts);
         }

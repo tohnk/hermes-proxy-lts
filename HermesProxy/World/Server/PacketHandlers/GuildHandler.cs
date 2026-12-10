@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using Framework.Constants;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -202,15 +202,20 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_DECLINE_GUILD_INVITES)]
         void HandleDeclineGuildInvites(SetAutoDeclineGuildInvites packet)
         {
-            GetSession().GameState.CurrentPlayerStorage.Settings.SetAutoBlockGuildInvites(packet.GuildInvitesShouldGetBlocked);
+            var gameState = GetSession().GameState;
+            var worldClient = GetSession().WorldClient;
+            if (gameState.CurrentPlayerStorage == null || gameState.CurrentPlayerGuid == null || worldClient == null)
+                return;
+
+            gameState.CurrentPlayerStorage.Settings.SetAutoBlockGuildInvites(packet.GuildInvitesShouldGetBlocked);
 
             // Send update to client
-            ObjectUpdate updateData = new ObjectUpdate(GetSession().GameState.CurrentPlayerGuid, UpdateTypeModern.Values, GetSession());
-            PlayerFlags flags = GetSession().GameState.CurrentPlayerStorage.Settings.CreateNewFlags();
+            ObjectUpdate updateData = new ObjectUpdate(gameState.CurrentPlayerGuid, UpdateTypeModern.Values, GetSession());
+            PlayerFlags flags = gameState.CurrentPlayerStorage.Settings.CreateNewFlags();
             updateData.PlayerData.PlayerFlags = (uint) flags;
-            UpdateObject updatePacket = new UpdateObject(GetSession().GameState);
+            UpdateObject updatePacket = new UpdateObject(gameState);
             updatePacket.ObjectUpdates.Add(updateData);
-            GetSession().WorldClient.SendPacketToClient(updatePacket);
+            worldClient.SendPacketToClient(updatePacket);
         }
 
         [PacketHandler(Opcode.CMSG_GUILD_AUTO_DECLINE_INVITATION)]
@@ -223,6 +228,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_ACTIVATE)]
         void HandleGuildBankActivate(GuildBankAtivate activate)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_ACTIVATE);
             packet.WriteGuid(activate.BankGuid.To64());
             packet.WriteBool(activate.FullUpdate);
@@ -232,6 +240,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_QUERY_TAB)]
         void HandleGuildBankQueryTab(GuildBankQueryTab query)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_QUERY_TAB);
             packet.WriteGuid(query.BankGuid.To64());
             packet.WriteUInt8(query.Tab);
@@ -242,6 +253,12 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_DEPOSIT_MONEY)]
         void HandleGuildBankDepositMoney(GuildBankDepositMoney deposit)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
+            if (deposit.Money > uint.MaxValue)
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_DEPOSIT_MONEY);
             packet.WriteGuid(deposit.BankGuid.To64());
             packet.WriteUInt32((uint)deposit.Money);
@@ -251,6 +268,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_TEXT_QUERY)]
         void HandleGuildBankTextQuery(GuildBankTextQuery query)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.MSG_QUERY_GUILD_BANK_TEXT);
             packet.WriteUInt8((byte)query.Tab);
             SendPacketToServer(packet);
@@ -259,6 +279,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_UPDATE_TAB)]
         void HandleGuildBankUpdateTab(GuildBankUpdateTab update)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_UPDATE_TAB);
             packet.WriteGuid(update.BankGuid.To64());
             packet.WriteUInt8(update.BankTab);
@@ -270,6 +293,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_LOG_QUERY)]
         void HandleGuildBankLogQuery(GuildBankLogQuery query)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.MSG_GUILD_BANK_LOG_QUERY);
             packet.WriteUInt8((byte)query.Tab);
             SendPacketToServer(packet);
@@ -278,6 +304,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_SET_TAB_TEXT)]
         void HandleGuildBankSetTabText(GuildBankSetTabText query)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SET_TAB_TEXT);
             packet.WriteUInt8((byte)query.Tab);
             packet.WriteCString(query.TabText);
@@ -287,6 +316,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_BUY_TAB)]
         void HandleGuildBankBuyTab(GuildBankBuyTab buy)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_BUY_TAB);
             packet.WriteGuid(buy.BankGuid.To64());
             packet.WriteUInt8(buy.BankTab);
@@ -296,6 +328,12 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_GUILD_BANK_WITHDRAW_MONEY)]
         void HandleGuildBankBuyTab(GuildBankWithdrawMoney withdraw)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
+            if (withdraw.Money > uint.MaxValue)
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_WITHDRAW_MONEY);
             packet.WriteGuid(withdraw.BankGuid.To64());
             packet.WriteUInt32((uint)withdraw.Money);
@@ -305,6 +343,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_AUTO_GUILD_BANK_ITEM)]
         void HandleGuildBankItem(AutoGuildBankItem item)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             // moves an item from the player to the bank
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SWAP_ITEMS);
             packet.WriteGuid(item.BankGuid.To64());
@@ -335,6 +376,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_MERGE_ITEM_WITH_GUILD_BANK_ITEM)]
         void HandleSplitItemToGuildBank(SplitItemToGuildBank item)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             // moves a specific amount of stacks from the player to the bank
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SWAP_ITEMS);
             packet.WriteGuid(item.BankGuid.To64());
@@ -364,6 +408,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_AUTO_STORE_GUILD_BANK_ITEM)]
         void HandleAutoStoreGuildBankItem(AutoStoreGuildBankItem item)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             // moves an item from the bank to the player
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SWAP_ITEMS);
             packet.WriteGuid(item.BankGuid.To64());
@@ -384,6 +431,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_STORE_GUILD_BANK_ITEM)]
         void HandleStoreGuildBankItem(AutoGuildBankItem item)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             // moves an item from the bank to a specific slot in the player inventory
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SWAP_ITEMS);
             packet.WriteGuid(item.BankGuid.To64());
@@ -414,6 +464,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_SPLIT_GUILD_BANK_ITEM_TO_INVENTORY)]
         void HandleMergeGuildBankItemWithItem(SplitItemToGuildBank item)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             // moves a specific amount of stacks from the bank to the player
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SWAP_ITEMS);
             packet.WriteGuid(item.BankGuid.To64());
@@ -443,6 +496,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_MOVE_GUILD_BANK_ITEM)]
         void HandleMoveGuildBankItem(MoveGuildBankItem item)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             // moves an item from the bank to the bank
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SWAP_ITEMS);
             packet.WriteGuid(item.BankGuid.To64());
@@ -465,6 +521,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_MERGE_GUILD_BANK_ITEM_WITH_GUILD_BANK_ITEM)]
         void HandleMoveGuildBankItem(SplitGuildBankItem item)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             // moves a specific amount of stacks from the bank to the bank
             WorldPacket packet = new WorldPacket(Opcode.CMSG_GUILD_BANK_SWAP_ITEMS);
             packet.WriteGuid(item.BankGuid.To64());

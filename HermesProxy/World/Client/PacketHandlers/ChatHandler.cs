@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -61,7 +61,7 @@ namespace HermesProxy.World.Client
                     joined.Channel = channelName;
                     joined.ChannelFlags = flags;
                     joined.ChatChannelID = channelId;
-                    joined.ChannelGUID = WowGuid128.Create(HighGuidType703.ChatChannel, (uint)GetSession().GameState.CurrentMapId, (uint)GetSession().GameState.CurrentZoneId, (ulong)channelId);
+                    joined.ChannelGUID = WowGuid128.Create(HighGuidType703.ChatChannel, GetSession().GameState.CurrentMapId ?? 0, (uint)GetSession().GameState.CurrentZoneId, (ulong)channelId);
                     SendPacketToClient(joined);
 
                     break;
@@ -77,7 +77,7 @@ namespace HermesProxy.World.Client
                     }
                     else
                     {
-                        left.ChatChannelID = GetSession().GameState.ChannelIds[channelName];
+                        left.ChatChannelID = GetSession().GameState.ChannelIds.TryGetValue(channelName, out int existingChannelId) ? existingChannelId : 0;
                         left.Suspended = false;
                     }
 
@@ -210,7 +210,7 @@ namespace HermesProxy.World.Client
             uint textLength = packet.ReadUInt32();
             string text = packet.ReadString(textLength);
             var chatTag = (ChatTag)packet.ReadUInt8();
-            var chatFlags = (ChatFlags)Enum.Parse(typeof(ChatFlags), chatTag.ToString());
+            var chatFlags = ChatMessageTypeHelper.ConvertChatTagToFlags(chatTag);
 
             if (Session.GameState.IgnoredPlayers.Contains(sender) && !chatFlags.HasFlag(ChatFlags.GM) && chatType != ChatMessageTypeVanilla.Ignored)
             {
@@ -227,7 +227,11 @@ namespace HermesProxy.World.Client
             if (!ChatPkt.CheckAddonPrefix(GetSession().GameState.AddonPrefixes, ref language, ref text, ref addonPrefix))
                 return;
 
-            ChatMessageTypeModern chatTypeModern = (ChatMessageTypeModern)Enum.Parse(typeof(ChatMessageTypeModern), chatType.ToString());
+            if (!ChatMessageTypeHelper.TryConvertVanillaToModern(chatType, out ChatMessageTypeModern chatTypeModern))
+            {
+                Log.Print(LogType.Warn, $"HandleServerChatMessageVanilla: Unsupported chat type {chatType}");
+                return;
+            }
             ChatPkt chat = new ChatPkt(GetSession(), chatTypeModern, text, language, sender, senderName, receiver, "", channelName, chatFlags, addonPrefix);
             SendPacketToClient(chat);
         }
@@ -360,7 +364,11 @@ namespace HermesProxy.World.Client
             if (!ChatPkt.CheckAddonPrefix(GetSession().GameState.AddonPrefixes, ref language, ref text, ref addonPrefix))
                 return;
 
-            ChatMessageTypeModern chatTypeModern = (ChatMessageTypeModern)Enum.Parse(typeof(ChatMessageTypeModern), chatType.ToString());
+            if (!ChatMessageTypeHelper.TryConvertWotLKToModern(chatType, out ChatMessageTypeModern chatTypeModern))
+            {
+                Log.Print(LogType.Warn, $"HandleServerChatMessageWotLK: Unsupported chat type {chatType}");
+                return;
+            }
             ChatPkt chat = new ChatPkt(GetSession(), chatTypeModern, text, language, sender, senderName, receiver, receiverName, channelName, chatFlags, addonPrefix, achievementId);
             SendPacketToClient(chat);
         }

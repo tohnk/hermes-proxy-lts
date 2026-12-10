@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
@@ -84,6 +84,7 @@ namespace HermesProxy.World.Client
 
             TradeUpdated trade = new();
             trade.WhichPlayer = packet.ReadUInt8();
+            trade.Id = tradeSession.TradeId;
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
             {
                 var actualTradeId = packet.ReadUInt32();
@@ -93,7 +94,6 @@ namespace HermesProxy.World.Client
                     return;
                 }
             }
-            trade.Id = tradeSession.TradeId;
 
             // these might be the client/current state indexes
             // but mangos sends TRADE_SLOT_COUNT here

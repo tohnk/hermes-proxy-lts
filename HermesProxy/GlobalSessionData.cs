@@ -117,13 +117,15 @@ namespace HermesProxy
         public Dictionary<uint, string> ItemTexts = new Dictionary<uint, string>();
         public ConcurrentDictionary<uint, uint> BattleFieldQueueTypes = new();
         public ConcurrentDictionary<uint, long> BattleFieldQueueTimes = new();
+        public ConcurrentDictionary<uint, byte> BattleFieldQueueArenaSizes = new();
+        public volatile uint ActiveBattleFieldQueueSlot;
         public Dictionary<uint, uint> DailyQuestsDone = new Dictionary<uint, uint>();
         public HashSet<WowGuid128> FlagCarrierGuids = new HashSet<WowGuid128>();
         public Dictionary<WowGuid64, ushort> ObjectSpawnCount = new Dictionary<WowGuid64, ushort>();
         public HashSet<WowGuid64> DespawnedGameObjects = new();
         public HashSet<WowGuid128> HunterPetGuids = new HashSet<WowGuid128>();
         public ConcurrentDictionary<WowGuid128, ArenaTeamInspectData[]> PlayerArenaTeams = new();
-        public HashSet<string> AddonPrefixes = new HashSet<string>();
+        public ConcurrentDictionary<string, byte> AddonPrefixes = new();
         public Dictionary<byte, Dictionary<byte, int>> FlatSpellMods = new Dictionary<byte, Dictionary<byte, int>>();
         public Dictionary<byte, Dictionary<byte, int>> PctSpellMods = new Dictionary<byte, Dictionary<byte, int>>();
         public Dictionary<WowGuid128, Dictionary<uint, WowGuid128>> LastAuraCasterOnTarget = new Dictionary<WowGuid128, Dictionary<uint, WowGuid128>>();
@@ -365,6 +367,14 @@ namespace HermesProxy
         public uint GetBattleFieldQueueType(uint queueSlot)
         {
             return BattleFieldQueueTypes.TryGetValue(queueSlot, out uint mapOrBgId) ? mapOrBgId : 0;
+        }
+        public void StoreBattleFieldQueueArenaSize(uint queueSlot, byte arenaTeamSize)
+        {
+            BattleFieldQueueArenaSizes[queueSlot] = arenaTeamSize;
+        }
+        public byte GetBattleFieldQueueArenaSize(uint queueSlot)
+        {
+            return BattleFieldQueueArenaSizes.TryGetValue(queueSlot, out byte arenaTeamSize) ? arenaTeamSize : (byte)0;
         }
         public void StoreAuraDurationLeft(WowGuid128 guid, byte slot, int duration, int currentTime)
         {
