@@ -1,4 +1,4 @@
-﻿using Framework.GameMath;
+using Framework.GameMath;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
@@ -467,10 +467,16 @@ namespace HermesProxy.World.Objects
 
         public static void ClampOrientation(ref float orientation)
         {
-            while (orientation < 0)
-                orientation += (float)(Math.PI * 2f);
-            while (orientation > (float)(Math.PI * 2f))
-                orientation -= (float)(Math.PI * 2f);
+            if (!float.IsFinite(orientation))
+            {
+                orientation = 0.0f;
+                return;
+            }
+
+            const float twoPi = (float)(Math.PI * 2.0);
+            orientation %= twoPi;
+            if (orientation < 0.0f)
+                orientation += twoPi;
         }
 
         // Must be called only after movement flags are converted to modern enum!

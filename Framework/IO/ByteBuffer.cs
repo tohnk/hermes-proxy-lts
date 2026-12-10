@@ -174,6 +174,13 @@ namespace Framework.IO
             return stream.Position < stream.Length;
         }
 
+        public long GetRemainingBytes()
+        {
+            Stream stream = GetCurrentStream();
+            long remaining = stream.Length - stream.Position;
+            return remaining > 0 ? remaining : 0;
+        }
+
         public uint ReadPackedTime()
         {
             return (uint)Time.GetUnixTimeFromPackedTime(ReadUInt32());

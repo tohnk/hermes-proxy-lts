@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.World.Enums;
 using HermesProxy.Enums;
 using System;
@@ -410,30 +410,51 @@ namespace HermesProxy
 
         public static uint ConvertSpellCastResult(uint result)
         {
+            string name;
             if (AddedInVersion(ClientVersionBuild.V3_0_2_9056))
-                return (uint)Enum.Parse(typeof(SpellCastResultClassic), ((SpellCastResultWotLK)result).ToString());
+                name = ((SpellCastResultWotLK)result).ToString();
             else if (AddedInVersion(ClientVersionBuild.V2_0_1_6180))
-                return (uint)Enum.Parse(typeof(SpellCastResultClassic), ((SpellCastResultTBC)result).ToString());
+                name = ((SpellCastResultTBC)result).ToString();
             else
-                return (uint)Enum.Parse(typeof(SpellCastResultClassic), ((SpellCastResultVanilla)result).ToString());
+                name = ((SpellCastResultVanilla)result).ToString();
+
+            if (Enum.TryParse(name, out SpellCastResultClassic modern))
+                return (uint)modern;
+
+            return (uint)SpellCastResultClassic.DontReport;
         }
 
         public static QuestGiverStatusModern ConvertQuestGiverStatus(byte status)
         {
+            string name;
             if (AddedInVersion(ClientVersionBuild.V3_0_2_9056))
-                return (QuestGiverStatusModern)Enum.Parse(typeof(QuestGiverStatusModern), ((QuestGiverStatusWotLK)status).ToString());
+                name = ((QuestGiverStatusWotLK)status).ToString();
             else if (AddedInVersion(ClientVersionBuild.V2_0_1_6180))
-                return (QuestGiverStatusModern)Enum.Parse(typeof(QuestGiverStatusModern), ((QuestGiverStatusTBC)status).ToString());
+                name = ((QuestGiverStatusTBC)status).ToString();
             else
-                return (QuestGiverStatusModern)Enum.Parse(typeof(QuestGiverStatusModern), ((QuestGiverStatusVanilla)status).ToString());
+                name = ((QuestGiverStatusVanilla)status).ToString();
+
+            if (Enum.TryParse(name, out QuestGiverStatusModern modern))
+                return modern;
+
+            return QuestGiverStatusModern.None;
         }
 
         public static InventoryResult ConvertInventoryResult(uint result)
         {
+            string name = null;
             if (RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
-                return (InventoryResult)Enum.Parse(typeof(InventoryResult), ((InventoryResultVanilla)result).ToString());
+                name = ((InventoryResultVanilla)result).ToString();
             else if (RemovedInVersion(ClientVersionBuild.V3_0_2_9056))
-                return (InventoryResult)Enum.Parse(typeof(InventoryResult), ((InventoryResultTBC)result).ToString());
+                name = ((InventoryResultTBC)result).ToString();
+
+            if (name != null)
+            {
+                if (Enum.TryParse(name, out InventoryResult modern))
+                    return modern;
+
+                return InventoryResult.CantEquipEver;
+            }
 
             return (InventoryResult)result;
         }
@@ -1014,14 +1035,22 @@ namespace HermesProxy
 
         public static byte ConvertResponseCodesValue(byte legacyValue)
         {
-            string legacyName = Enum.ToObject(LegacyVersion.GetResponseCodesEnum(), legacyValue).ToString();
-            byte modernValue = (byte)Enum.Parse(GetResponseCodesEnum(), legacyName);
-            return modernValue;
+            Type legacyEnum = LegacyVersion.GetResponseCodesEnum();
+            Type modernEnum = GetResponseCodesEnum();
+            string legacyName = Enum.ToObject(legacyEnum, legacyValue).ToString();
+            if (!string.IsNullOrEmpty(legacyName) && Enum.TryParse(modernEnum, legacyName, out object modernObj))
+                return Convert.ToByte(modernObj);
+
+            return legacyValue;
         }
 
         public static byte ConvertSocketColor(byte legacyValue)
         {
-            return (byte)Enum.Parse(typeof(SocketColorModern), ((SocketColorLegacy)legacyValue).ToString());
+            string name = ((SocketColorLegacy)legacyValue).ToString();
+            if (Enum.TryParse(name, out SocketColorModern modern))
+                return (byte)modern;
+
+            return 0;
         }
     }
 }

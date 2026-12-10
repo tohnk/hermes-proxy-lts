@@ -1,4 +1,4 @@
-﻿using HermesProxy.Enums;
+using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using HermesProxy.World.Server.Packets;
@@ -563,7 +563,7 @@ namespace HermesProxy.World.Client
             team.PersonalRating = packet.ReadInt32();
             GetSession().GameState.StoreArenaTeamDataForPlayer(inspect.PlayerGUID, slot, team);
             for (byte i = 0; i < 3; i++)
-                inspect.ArenaTeams.Add(GetSession().GameState.GetArenaTeamDataForPlayer(inspect.PlayerGUID, slot));
+                inspect.ArenaTeams.Add(GetSession().GameState.GetArenaTeamDataForPlayer(inspect.PlayerGUID, i));
             SendPacketToClient(inspect);
         }
 

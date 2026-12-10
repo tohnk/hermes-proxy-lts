@@ -1,4 +1,4 @@
-﻿using Framework.GameMath;
+using Framework.GameMath;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
@@ -164,8 +164,13 @@ namespace HermesProxy.World.Client
                 transfer.Reason = (TransferAbortReasonModern)packet.ReadUInt8();
             else
             {
-                TransferAbortReasonLegacy legacyReason = (TransferAbortReasonLegacy)packet.ReadUInt8();
-                transfer.Reason = (TransferAbortReasonModern)Enum.Parse(typeof(TransferAbortReasonModern), legacyReason.ToString());
+                byte rawReason = packet.ReadUInt8();
+                TransferAbortReasonLegacy legacyReason = (TransferAbortReasonLegacy)rawReason;
+                if (Enum.IsDefined(typeof(TransferAbortReasonLegacy), rawReason) &&
+                    Enum.TryParse(legacyReason.ToString(), out TransferAbortReasonModern modernReason))
+                    transfer.Reason = modernReason;
+                else
+                    transfer.Reason = TransferAbortReasonModern.Error;
             }
 
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
@@ -178,17 +183,31 @@ namespace HermesProxy.World.Client
         [PacketHandler(Opcode.SMSG_NEW_WORLD)]
         void HandleNewWorld(WorldPacket packet)
         {
+            var gameState = GetSession().GameState;
+            lock (gameState.ObjectCacheLock)
+            {
+                gameState.ObjectCacheLegacy.Clear();
+                gameState.ObjectCacheModern.Clear();
+            }
+            gameState.OriginalObjectTypes.Clear();
+            gameState.UnitAuraDurationUpdateTime.Clear();
+            gameState.UnitAuraDurationLeft.Clear();
+            gameState.UnitAuraDurationFull.Clear();
+            gameState.UnitAuraCaster.Clear();
+            gameState.LastAuraCasterOnTarget.Clear();
+            gameState.DespawnedGameObjects.Clear();
+
             NewWorld teleport = new NewWorld();
-            GetSession().GameState.CurrentMapId = teleport.MapID = packet.ReadUInt32();
+            gameState.CurrentMapId = teleport.MapID = packet.ReadUInt32();
             teleport.Position = packet.ReadVector3();
             teleport.Orientation = packet.ReadFloat();
             teleport.Reason = 4;
-            GetSession().GameState.IsFirstEnterWorld = false;
+            gameState.IsFirstEnterWorld = false;
 
-            if (GetSession().GameState.IsWaitingForNewWorld)
+            if (gameState.IsWaitingForNewWorld)
             {
-                GetSession().GameState.IsWaitingForNewWorld = false;
-                GetSession().GameState.IsWaitingForWorldPortAck = true;
+                gameState.IsWaitingForNewWorld = false;
+                gameState.IsWaitingForWorldPortAck = true;
                 SendPacketToClient(teleport);
                 if (teleport.MapID > 1)
                 {
@@ -365,15 +384,21 @@ namespace HermesProxy.World.Client
         {
             var uncompressedSize = packet.ReadInt32();
 
-            WorldPacket pkt = packet.Inflate(uncompressedSize);
+            using WorldPacket pkt = packet.Inflate(uncompressedSize);
 
             while (pkt.CanRead())
             {
                 var size = pkt.ReadUInt8();
+                if (size < 2 || pkt.GetRemainingBytes() < size)
+                {
+                    Log.Print(LogType.Error, $"Malformed sub-packet in SMSG_COMPRESSED_MOVES (size={size}, remaining={pkt.GetRemainingBytes()}).");
+                    break;
+                }
+
                 var opc = pkt.ReadUInt16();
                 var data = pkt.ReadBytes((uint)(size - 2));
 
-                var pkt2 = new WorldPacket(opc, data);
+                using var pkt2 = new WorldPacket(opc, data);
                 pkt2.SetReceiveTime(pkt.GetReceivedTime());
                 HandlePacket(pkt2);
             }

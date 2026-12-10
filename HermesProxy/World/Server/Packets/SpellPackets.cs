@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -450,11 +450,23 @@ namespace HermesProxy.World.Server.Packets
             var optionalReagents = data.ReadUInt32();
             var optionalCurrencies = data.ReadUInt32();
 
+            if (optionalReagents > (uint)OptionalReagents.GetLimit() ||
+                optionalCurrencies > (uint)OptionalCurrencies.GetLimit())
+                throw new System.IO.InvalidDataException($"SpellCastRequest reagent/currency counts ({optionalReagents}, {optionalCurrencies}) exceed limit.");
+
             for (var i = 0; i < optionalReagents; ++i)
-                OptionalReagents[i].Read(data);
+            {
+                SpellOptionalReagent reagent = new();
+                reagent.Read(data);
+                OptionalReagents.Add(reagent);
+            }
 
             for (var i = 0; i < optionalCurrencies; ++i)
-                OptionalCurrencies[i].Read(data);
+            {
+                SpellExtraCurrencyCost currency = new();
+                currency.Read(data);
+                OptionalCurrencies.Add(currency);
+            }
 
             SendCastFlags = data.ReadBits<uint>(5);
             if (data.HasBit())

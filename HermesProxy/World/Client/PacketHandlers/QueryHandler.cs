@@ -496,33 +496,39 @@ namespace HermesProxy.World.Client
 
         void SendItemUpdatesIfNeeded(ItemTemplate item)
         {
-            ItemRecord row;
-            bool existingItem = GameData.ItemRecordsStore.TryGetValue(item.Entry, out row);
-
-            DBReply reply = GameData.GenerateItemUpdateIfNeeded(item);
-            if (reply != null)
-                SendPacketToClient(reply);
-
-            reply = GameData.GenerateItemSparseUpdateIfNeeded(item);
-            if (reply != null)
-                SendPacketToClient(reply);
-
-            for (byte i = 0; i < 5; i++)
+            var replies = new List<DBReply>();
+            lock (GameData.HotfixLock)
             {
-                reply = GameData.GenerateItemEffectUpdateIfNeeded(item, i);
+                bool existingItem = GameData.HasItemRecord(item.Entry);
+
+                DBReply reply = GameData.GenerateItemUpdateIfNeeded(item);
                 if (reply != null)
-                    SendPacketToClient(reply);
+                    replies.Add(reply);
+
+                reply = GameData.GenerateItemSparseUpdateIfNeeded(item);
+                if (reply != null)
+                    replies.Add(reply);
+
+                for (byte i = 0; i < 5; i++)
+                {
+                    reply = GameData.GenerateItemEffectUpdateIfNeeded(item, i);
+                    if (reply != null)
+                        replies.Add(reply);
+                }
+
+                if (GameData.ItemCanHaveModel(item) && !existingItem)
+                {
+                    reply = GameData.GenerateItemAppearanceUpdateIfNeeded(item);
+                    if (reply != null)
+                        replies.Add(reply);
+
+                    reply = GameData.GenerateItemModifiedAppearanceUpdateIfNeeded(item);
+                    if (reply != null)
+                        replies.Add(reply);
+                }
             }
 
-            if (!GameData.ItemCanHaveModel(item) || existingItem)
-                return;
-
-            reply = GameData.GenerateItemAppearanceUpdateIfNeeded(item);
-            if (reply != null)
-                SendPacketToClient(reply);
-
-            reply = GameData.GenerateItemModifiedAppearanceUpdateIfNeeded(item);
-            if (reply != null)
+            foreach (var reply in replies)
                 SendPacketToClient(reply);
         }
 

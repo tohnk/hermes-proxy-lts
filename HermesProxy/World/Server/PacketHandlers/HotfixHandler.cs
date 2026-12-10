@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -113,8 +113,7 @@ namespace HermesProxy.World.Server
             HotfixConnect connect = new HotfixConnect();
             foreach (uint id in request.Hotfixes)
             {
-                HotfixRecord record;
-                if (GameData.Hotfixes.TryGetValue(id, out record))
+                if (GameData.TryGetHotfix(id, out HotfixRecord record))
                 {
                     Log.Print(LogType.Debug, $"Hotfix record {record.RecordId} from {record.TableHash}.");
                     connect.Hotfixes.Add(record);

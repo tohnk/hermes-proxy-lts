@@ -20,17 +20,29 @@ namespace HermesProxy.World.Client
         [PacketHandler(Opcode.SMSG_DESTROY_OBJECT)]
         void HandleDestroyObject(WorldPacket packet)
         {
-            WowGuid128 guid = packet.ReadGuid().To128(GetSession().GameState);
-            lock (GetSession().GameState.ObjectCacheLock)
-            {
-                GetSession().GameState.ObjectCacheLegacy.Remove(guid);
-                GetSession().GameState.ObjectCacheModern.Remove(guid);
-            }
-            GetSession().GameState.LastAuraCasterOnTarget.Remove(guid);
+            var gameState = GetSession().GameState;
+            WowGuid128 guid = packet.ReadGuid().To128(gameState);
+            EvictObjectCaches(gameState, guid);
 
-            UpdateObject updateObject = new UpdateObject(GetSession().GameState);
+            UpdateObject updateObject = new UpdateObject(gameState);
             updateObject.DestroyedGuids.Add(guid);
             SendPacketToClient(updateObject);
+        }
+
+        static void EvictObjectCaches(GameSessionData gameState, WowGuid128 guid)
+        {
+            lock (gameState.ObjectCacheLock)
+            {
+                gameState.ObjectCacheLegacy.Remove(guid);
+                gameState.ObjectCacheModern.Remove(guid);
+            }
+            gameState.OriginalObjectTypes.TryRemove(guid, out _);
+            gameState.UnitAuraDurationUpdateTime.Remove(guid);
+            gameState.UnitAuraDurationLeft.Remove(guid);
+            gameState.UnitAuraDurationFull.Remove(guid);
+            gameState.UnitAuraCaster.Remove(guid);
+            gameState.LastAuraCasterOnTarget.Remove(guid);
+            gameState.ItemGems.Remove(guid);
         }
 
         [PacketHandler(Opcode.SMSG_COMPRESSED_UPDATE_OBJECT)]
@@ -306,24 +318,21 @@ namespace HermesProxy.World.Client
                 // Temporary fix for freeze issue after hunter 'Eyes of the Beast' exclude current player guid when update OutOfRangeGuids.
                 // It was fixed in vmangos but some cores might not have been updated yet
                 // See: https://github.com/vmangos/core/commit/14b2598d8d9f0910cb1a492b81502296d272dad3
-                if (guid == GetSession().GameState.CurrentPlayerGuid)
+                var gameState = GetSession().GameState;
+                if (guid == gameState.CurrentPlayerGuid)
                     continue;
                 PrintString($"Guid = {objCount}", index, j);
-                lock (GetSession().GameState.ObjectCacheLock)
-                {
-                    GetSession().GameState.ObjectCacheLegacy.Remove(guid);
-                    GetSession().GameState.ObjectCacheModern.Remove(guid);
-                }
-                GetSession().GameState.LastAuraCasterOnTarget.Remove(guid);
 
                 // If the pet is too far away, sends a SMSG_UPDATE_OBJECT protocol
-                if (GetSession().GameState.CurrentPetGuid == guid)
+                if (gameState.CurrentPetGuid == guid)
                 {
-                    UpdateObject updateObject2 = new UpdateObject(GetSession().GameState);
+                    UpdateObject updateObject2 = new UpdateObject(gameState);
                     ObjectUpdate updateData2 = new ObjectUpdate(guid, UpdateTypeModern.Values, GetSession());
                     updateObject2.ObjectUpdates.Add(updateData2);
                     SendPacketToClient(updateObject2);
                 }
+
+                EvictObjectCaches(gameState, guid);
                 updateObject.OutOfRangeGuids.Add(guid);
             }
         }
@@ -340,11 +349,11 @@ namespace HermesProxy.World.Client
         {
             BitArray updateMaskArray = null;
             var updates = ReadValuesUpdateBlock(packet, ref type, index, true, null, out updateMaskArray, out var actuallyChangedValuesMaskArray);
-            StoreObjectUpdate(guid, type, updateMaskArray, updates, auraUpdate, null, true, updateData, actuallyChangedValuesMaskArray);
             lock (GetSession().GameState.ObjectCacheLock)
             {
                 GetSession().GameState.ObjectCacheLegacy[guid] = updates;
             }
+            StoreObjectUpdate(guid, type, updateMaskArray, updates, auraUpdate, null, true, updateData, actuallyChangedValuesMaskArray);
         }
 
         public void ReadValuesUpdateBlock(WorldPacket packet, WowGuid128 guid, ObjectUpdate updateData, AuraUpdate auraUpdate, PowerUpdate powerUpdate, int index)
@@ -479,6 +488,9 @@ namespace HermesProxy.World.Client
                     }
                 }
             }
+
+            if (outActuallyChangedValuesMaskArray.Length < mask.Length)
+                outActuallyChangedValuesMaskArray.Length = mask.Length;
 
             int objectEnd = LegacyVersion.GetUpdateField(ObjectField.OBJECT_END);
             for (var i = 0; i < mask.Count; ++i)
@@ -1185,7 +1197,10 @@ namespace HermesProxy.World.Client
                 int OBJECT_FIELD_SCALE_X = LegacyVersion.GetUpdateField(ObjectField.OBJECT_FIELD_SCALE_X);
                 if (UNIT_FIELD_NATIVEDISPLAYID >= 0 && UNIT_FIELD_MOUNTDISPLAYID >= 0 && OBJECT_FIELD_SCALE_X >= 0)
                 {
-                    if (!changedValuesMask.Get(UNIT_FIELD_NATIVEDISPLAYID) && !changedValuesMask.Get(UNIT_FIELD_MOUNTDISPLAYID) && !changedValuesMask.Get(OBJECT_FIELD_SCALE_X))
+                    bool nativeChanged = UNIT_FIELD_NATIVEDISPLAYID < changedValuesMask.Length && changedValuesMask.Get(UNIT_FIELD_NATIVEDISPLAYID);
+                    bool mountChanged = UNIT_FIELD_MOUNTDISPLAYID < changedValuesMask.Length && changedValuesMask.Get(UNIT_FIELD_MOUNTDISPLAYID);
+                    bool scaleChanged = OBJECT_FIELD_SCALE_X < changedValuesMask.Length && changedValuesMask.Get(OBJECT_FIELD_SCALE_X);
+                    if (!nativeChanged && !mountChanged && !scaleChanged)
                         return; // No need for an update
 
                     int nativeDisplayId = Session.GameState.GetLegacyFieldValueInt32(guid, UnitField.UNIT_FIELD_DISPLAYID);
@@ -1924,13 +1939,31 @@ namespace HermesProxy.World.Client
                 int UNIT_FIELD_ATTACK_POWER_MODS = LegacyVersion.GetUpdateField(UnitField.UNIT_FIELD_ATTACK_POWER_MODS);
                 if (UNIT_FIELD_ATTACK_POWER_MODS >= 0 && updateMaskArray[UNIT_FIELD_ATTACK_POWER_MODS])
                 {
-                    updateData.UnitData.AttackPowerModNeg = (updates[UNIT_FIELD_ATTACK_POWER_MODS].Int32Value & 0xFFFF);
-                    updateData.UnitData.AttackPowerModPos = ((updates[UNIT_FIELD_ATTACK_POWER_MODS].Int32Value >> 16) & 0xFFFF);
+                    uint mods = updates[UNIT_FIELD_ATTACK_POWER_MODS].UInt32Value;
+                    updateData.UnitData.AttackPowerModPos = (short)(mods & 0xFFFF);
+                    updateData.UnitData.AttackPowerModNeg = (short)((mods >> 16) & 0xFFFF);
+                }
+                int UNIT_FIELD_ATTACK_POWER_MULTIPLIER = LegacyVersion.GetUpdateField(UnitField.UNIT_FIELD_ATTACK_POWER_MULTIPLIER);
+                if (UNIT_FIELD_ATTACK_POWER_MULTIPLIER >= 0 && updateMaskArray[UNIT_FIELD_ATTACK_POWER_MULTIPLIER])
+                {
+                    updateData.UnitData.AttackPowerMultiplier = updates[UNIT_FIELD_ATTACK_POWER_MULTIPLIER].FloatValue;
+                }
+                int UNIT_FIELD_RANGED_ATTACK_POWER = LegacyVersion.GetUpdateField(UnitField.UNIT_FIELD_RANGED_ATTACK_POWER);
+                if (UNIT_FIELD_RANGED_ATTACK_POWER >= 0 && updateMaskArray[UNIT_FIELD_RANGED_ATTACK_POWER])
+                {
+                    updateData.UnitData.RangedAttackPower = updates[UNIT_FIELD_RANGED_ATTACK_POWER].Int32Value;
+                }
+                int UNIT_FIELD_RANGED_ATTACK_POWER_MODS = LegacyVersion.GetUpdateField(UnitField.UNIT_FIELD_RANGED_ATTACK_POWER_MODS);
+                if (UNIT_FIELD_RANGED_ATTACK_POWER_MODS >= 0 && updateMaskArray[UNIT_FIELD_RANGED_ATTACK_POWER_MODS])
+                {
+                    uint rangedMods = updates[UNIT_FIELD_RANGED_ATTACK_POWER_MODS].UInt32Value;
+                    updateData.UnitData.RangedAttackPowerModPos = (short)(rangedMods & 0xFFFF);
+                    updateData.UnitData.RangedAttackPowerModNeg = (short)((rangedMods >> 16) & 0xFFFF);
                 }
                 int UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER = LegacyVersion.GetUpdateField(UnitField.UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER);
                 if (UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER >= 0 && updateMaskArray[UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER])
                 {
-                    updateData.UnitData.AttackPowerMultiplier = updates[UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER].FloatValue;
+                    updateData.UnitData.RangedAttackPowerMultiplier = updates[UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER].FloatValue;
                 }
                 int UNIT_FIELD_MINRANGEDDAMAGE = LegacyVersion.GetUpdateField(UnitField.UNIT_FIELD_MINRANGEDDAMAGE);
                 if (UNIT_FIELD_MINRANGEDDAMAGE >= 0 && updateMaskArray[UNIT_FIELD_MINRANGEDDAMAGE])
@@ -2375,17 +2408,15 @@ namespace HermesProxy.World.Client
                 if (PLAYER_EXPLORED_ZONES_1 >= 0)
                 {
                     int maxZones = LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180) ? 128 : 64;
-                    for (int i = 0; i < maxZones; i++)
+                    for (int i = 0; i < maxZones; i += 2)
                     {
-                        if (updateMaskArray[PLAYER_EXPLORED_ZONES_1 + i])
+                        bool lowUpdated = updateMaskArray[PLAYER_EXPLORED_ZONES_1 + i];
+                        bool highUpdated = (i + 1 < maxZones) && updateMaskArray[PLAYER_EXPLORED_ZONES_1 + i + 1];
+                        if (lowUpdated || highUpdated)
                         {
-                            if ((i & 1) != 0)
-                            {
-                                ulong oldValue = updateData.ActivePlayerData.ExploredZones[i / 2] != null ? (ulong)updateData.ActivePlayerData.ExploredZones[i / 2] : 0;
-                                updateData.ActivePlayerData.ExploredZones[i / 2] = oldValue | ((ulong)updates[PLAYER_EXPLORED_ZONES_1 + i].UInt32Value << 32);
-                            }
-                            else
-                                updateData.ActivePlayerData.ExploredZones[i / 2] = updates[PLAYER_EXPLORED_ZONES_1 + i].UInt32Value;
+                            uint low = updates.TryGetValue(PLAYER_EXPLORED_ZONES_1 + i, out var lowField) ? lowField.UInt32Value : 0u;
+                            uint high = (i + 1 < maxZones && updates.TryGetValue(PLAYER_EXPLORED_ZONES_1 + i + 1, out var highField)) ? highField.UInt32Value : 0u;
+                            updateData.ActivePlayerData.ExploredZones[i / 2] = ((ulong)high << 32) | low;
                         }
                     }
                 }
@@ -2782,11 +2813,17 @@ namespace HermesProxy.World.Client
                 int GAMEOBJECT_ROTATION = LegacyVersion.GetUpdateField(GameObjectField.GAMEOBJECT_ROTATION);
                 if (GAMEOBJECT_ROTATION >= 0 && updateData.CreateData != null && updateData.CreateData.MoveInfo != null)
                 {
+                    bool anyRotationComponent = false;
                     for (int i = 0; i < 4; i++)
                     {
                         if (updateMaskArray[GAMEOBJECT_ROTATION + i])
+                        {
                             updateData.CreateData.MoveInfo.Rotation[i] = updates[GAMEOBJECT_ROTATION + i].FloatValue;
+                            anyRotationComponent = true;
+                        }
                     }
+                    if (anyRotationComponent)
+                        updateData.CreateData.MoveInfo.Rotation.Normalize();
 
                     // Fix for invalid movement of Deeprun Tram, some carts were going through the wall (in the opposite direction)
                     // Entry IDs of Trams:

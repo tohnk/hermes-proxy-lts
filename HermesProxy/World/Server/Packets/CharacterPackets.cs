@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -334,9 +334,10 @@ namespace HermesProxy.World.Server.Packets
 
         public override void Write()
         {
-            _worldPacket.WriteBool(Success);
+            _worldPacket.WriteBit(Success);
+            _worldPacket.WriteBits(Name.GetByteCount(), 6);
+            _worldPacket.FlushBits();
 
-            _worldPacket.WriteBits(Name.Length, 6);
             _worldPacket.WriteString(Name);
         }
 
@@ -394,9 +395,12 @@ namespace HermesProxy.World.Server.Packets
             if (hasTemplateSet)
                 CreateInfo.TemplateSet = _worldPacket.ReadUInt32();
 
+            if (customizationCount > (uint)CreateInfo.Customizations.GetLimit())
+                throw new System.IO.InvalidDataException($"CreateCharacter customizationCount {customizationCount} exceeds limit {CreateInfo.Customizations.GetLimit()}.");
+
             for (var i = 0; i < customizationCount; ++i)
             {
-                CreateInfo.Customizations[i] = new ChrCustomizationChoice(_worldPacket.ReadUInt32(), _worldPacket.ReadUInt32());
+                CreateInfo.Customizations.Add(new ChrCustomizationChoice(_worldPacket.ReadUInt32(), _worldPacket.ReadUInt32()));
             }
 
             CreateInfo.Customizations.Sort();
@@ -1154,7 +1158,7 @@ namespace HermesProxy.World.Server.Packets
             {
                 WowGuid128 guid = _worldPacket.ReadPackedGuid128();
                 byte pos = _worldPacket.ReadUInt8();
-                changedPositionsList.Add(guid.Low, pos);
+                changedPositionsList[guid.Low] = pos;
             }
         }
 

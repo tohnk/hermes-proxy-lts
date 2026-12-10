@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -14,6 +15,10 @@ namespace HermesProxy.World
 {
     public static class GameData
     {
+        public static readonly object HotfixLock = new();
+        private static readonly object _broadcastTextLock = new();
+        private const int MaxBroadcastTextEntries = 100000;
+
         // From CSV
         internal static Dictionary<uint, Dictionary<string, byte[]>> BuildAuthSeeds { get; private set; } = new();
         public static SortedDictionary<uint, BroadcastText> BroadcastTextStore = new SortedDictionary<uint, BroadcastText>();
@@ -27,7 +32,7 @@ namespace HermesProxy.World
         public static Dictionary<uint, ItemEffect> ItemEffectStore = new Dictionary<uint, ItemEffect>();
         public static Dictionary<uint, Battleground> Battlegrounds = new Dictionary<uint, Battleground>();
         public static Dictionary<uint, ChatChannel> ChatChannels = new Dictionary<uint, ChatChannel>();
-        public static Dictionary<uint, Dictionary<uint, byte>> ItemEffects = new Dictionary<uint, Dictionary<uint, byte>>();
+        public static ConcurrentDictionary<uint, ConcurrentDictionary<uint, byte>> ItemEffects = new();
         public static Dictionary<uint, uint> ItemEnchantVisuals = new Dictionary<uint, uint>();
         public static Dictionary<uint, uint> SpellVisuals = new Dictionary<uint, uint>();
         public static Dictionary<uint, uint> LearnSpells = new Dictionary<uint, uint>();
@@ -50,24 +55,38 @@ namespace HermesProxy.World
         public static Dictionary<uint /*questId*/, uint /*questBit*/> QuestBits = new Dictionary<uint, uint>();
 
         // From Server
-        public static Dictionary<uint, ItemTemplate> ItemTemplates = new Dictionary<uint, ItemTemplate>();
-        public static Dictionary<uint, CreatureTemplate> CreatureTemplates = new Dictionary<uint, CreatureTemplate>();
-        public static Dictionary<uint, QuestTemplate> QuestTemplates = new Dictionary<uint, QuestTemplate>();
-        public static Dictionary<uint, string> ItemNames = new Dictionary<uint, string>();
+        public static ConcurrentDictionary<uint, ItemTemplate> ItemTemplates = new();
+        public static ConcurrentDictionary<uint, CreatureTemplate> CreatureTemplates = new();
+        public static ConcurrentDictionary<uint, QuestTemplate> QuestTemplates = new();
+        public static ConcurrentDictionary<uint, string> ItemNames = new();
 
         #region GettersAndSetters
+        public static bool HasItemRecord(uint entry)
+        {
+            lock (HotfixLock)
+                return ItemRecordsStore.ContainsKey(entry);
+        }
+
+        public static List<HotfixRecord> GetHotfixesSnapshot()
+        {
+            lock (HotfixLock)
+                return new List<HotfixRecord>(Hotfixes.Values);
+        }
+
+        public static bool TryGetHotfix(uint id, out HotfixRecord record)
+        {
+            lock (HotfixLock)
+                return Hotfixes.TryGetValue(id, out record);
+        }
+
         public static void StoreItemName(uint entry, string name)
         {
-            if (ItemNames.ContainsKey(entry))
-                ItemNames[entry] = name;
-            else
-                ItemNames.Add(entry, name);
+            ItemNames[entry] = name;
         }
 
         public static string GetItemName(uint entry)
         {
-            string data;
-            if (ItemNames.TryGetValue(entry, out data))
+            if (ItemNames.TryGetValue(entry, out string data))
                 return data;
 
             ItemTemplate template = GetItemTemplate(entry);
@@ -79,40 +98,31 @@ namespace HermesProxy.World
 
         public static void StoreItemTemplate(uint entry, ItemTemplate template)
         {
-            if (ItemTemplates.ContainsKey(entry))
-                ItemTemplates[entry] = template;
-            else
-                ItemTemplates.Add(entry, template);
+            ItemTemplates[entry] = template;
         }
 
         public static ItemTemplate GetItemTemplate(uint entry)
         {
-            ItemTemplate data;
-            if (ItemTemplates.TryGetValue(entry, out data))
-                return data;
-            return null;
+            return ItemTemplates.TryGetValue(entry, out ItemTemplate data) ? data : null;
         }
 
         public static void StoreQuestTemplate(uint entry, QuestTemplate template)
         {
-            if (QuestTemplates.ContainsKey(entry))
-                QuestTemplates[entry] = template;
-            else
-                QuestTemplates.Add(entry, template);
+            QuestTemplates[entry] = template;
         }
 
         public static QuestTemplate GetQuestTemplate(uint entry)
         {
-            QuestTemplate data;
-            if (QuestTemplates.TryGetValue(entry, out data))
-                return data;
-            return null;
+            return QuestTemplates.TryGetValue(entry, out QuestTemplate data) ? data : null;
         }
 
         public static QuestObjective GetQuestObjectiveForItem(uint entry)
         {
             foreach (var quest in QuestTemplates)
             {
+                if (quest.Value?.Objectives == null)
+                    continue;
+
                 foreach (var objective in quest.Value.Objectives)
                 {
                     if (objective.ObjectID == entry &&
@@ -133,18 +143,12 @@ namespace HermesProxy.World
         
         public static void StoreCreatureTemplate(uint entry, CreatureTemplate template)
         {
-            if (CreatureTemplates.ContainsKey(entry))
-                CreatureTemplates[entry] = template;
-            else
-                CreatureTemplates.Add(entry, template);
+            CreatureTemplates[entry] = template;
         }
 
         public static CreatureTemplate GetCreatureTemplate(uint entry)
         {
-            CreatureTemplate data;
-            if (CreatureTemplates.TryGetValue(entry, out data))
-                return data;
-            return null;
+            return CreatureTemplates.TryGetValue(entry, out CreatureTemplate data) ? data : null;
         }
 
         public static uint GetItemDisplayId(uint entry)
@@ -167,23 +171,28 @@ namespace HermesProxy.World
 
         public static ItemAppearance GetItemAppearanceByDisplayId(uint displayId)
         {
-            foreach (var item in ItemAppearanceStore)
+            lock (HotfixLock)
             {
-                if (item.Value.ItemDisplayInfoID == (int)displayId)
-                    return item.Value;
+                foreach (var item in ItemAppearanceStore)
+                {
+                    if (item.Value.ItemDisplayInfoID == (int)displayId)
+                        return item.Value;
+                }
             }
             return null;
         }
 
         public static ItemAppearance GetItemAppearanceByItemId(uint itemId)
         {
-            ItemModifiedAppearance modAppearance = GetItemModifiedAppearanceByItemId(itemId);
-            if (modAppearance == null)
-                return null;
+            lock (HotfixLock)
+            {
+                ItemModifiedAppearance modAppearance = GetItemModifiedAppearanceByItemId(itemId);
+                if (modAppearance == null)
+                    return null;
 
-            ItemAppearance data;
-            if (ItemAppearanceStore.TryGetValue((uint)modAppearance.ItemAppearanceID, out data))
-                return data;
+                if (ItemAppearanceStore.TryGetValue((uint)modAppearance.ItemAppearanceID, out ItemAppearance data))
+                    return data;
+            }
             return null;
         }
 
@@ -197,13 +206,16 @@ namespace HermesProxy.World
 
         public static ItemModifiedAppearance GetItemModifiedAppearanceByDisplayId(uint displayId)
         {
-            ItemAppearance appearance = GetItemAppearanceByDisplayId(displayId);
-            if (appearance != null)
+            lock (HotfixLock)
             {
-                foreach (var item in ItemModifiedAppearanceStore)
+                ItemAppearance appearance = GetItemAppearanceByDisplayId(displayId);
+                if (appearance != null)
                 {
-                    if (item.Value.ItemAppearanceID == appearance.Id)
-                        return item.Value;
+                    foreach (var item in ItemModifiedAppearanceStore)
+                    {
+                        if (item.Value.ItemAppearanceID == appearance.Id)
+                            return item.Value;
+                    }
                 }
             }
             return null;
@@ -211,27 +223,33 @@ namespace HermesProxy.World
 
         public static ItemModifiedAppearance GetItemModifiedAppearanceByItemId(uint itemId)
         {
-            foreach (var item in ItemModifiedAppearanceStore)
+            lock (HotfixLock)
             {
-                if (item.Value.ItemID == (int)itemId)
-                    return item.Value;
+                foreach (var item in ItemModifiedAppearanceStore)
+                {
+                    if (item.Value.ItemID == (int)itemId)
+                        return item.Value;
+                }
             }
             return null;
         }
 
         public static ItemEffect GetItemEffectByItemId(uint itemId, byte slot)
         {
-            foreach (var item in ItemEffectStore)
+            lock (HotfixLock)
             {
-                if (item.Value.ParentItemID == itemId && item.Value.LegacySlotIndex == slot)
-                    return item.Value;
+                foreach (var item in ItemEffectStore)
+                {
+                    if (item.Value.ParentItemID == itemId && item.Value.LegacySlotIndex == slot)
+                        return item.Value;
+                }
             }
             return null;
         }
 
         public static uint GetFirstFreeId(System.Collections.IDictionary dict, uint after = 0)
         {
-            uint firstEntry = 0;
+            uint firstEntry = after > 0 ? after + 1 : 0;
             foreach (var item in dict)
             {
                 var type = item.GetType();
@@ -252,26 +270,15 @@ namespace HermesProxy.World
 
         public static void SaveItemEffectSlot(uint itemId, uint spellId, byte slot)
         {
-            if (ItemEffects.ContainsKey(itemId))
-            {
-                if (ItemEffects[itemId].ContainsKey(spellId))
-                    ItemEffects[itemId][spellId] = slot;
-                else
-                    ItemEffects[itemId].Add(spellId, slot);
-            }
-            else
-            {
-                Dictionary<uint, byte> dict = new Dictionary<uint, byte>();
-                dict.Add(spellId, slot);
-                ItemEffects.Add(itemId, dict);
-            }
+            var dict = ItemEffects.GetOrAdd(itemId, _ => new ConcurrentDictionary<uint, byte>());
+            dict[spellId] = slot;
         }
 
         public static byte GetItemEffectSlot(uint itemId, uint spellId)
         {
-            if (ItemEffects.ContainsKey(itemId) &&
-                ItemEffects[itemId].ContainsKey(spellId))
-                return ItemEffects[itemId][spellId];
+            if (ItemEffects.TryGetValue(itemId, out var dict) &&
+                dict.TryGetValue(spellId, out byte slot))
+                return slot;
             return 0;
         }
 
@@ -331,7 +338,7 @@ namespace HermesProxy.World
             if (displayData.ModelId == 0)
                 return 1.0f;
 
-            var modelData = GetModelData(displayId);
+            var modelData = GetModelData(displayData.ModelId);
             return displayData.DisplayScale * modelData.ModelScale;
         }
         
@@ -454,35 +461,44 @@ namespace HermesProxy.World
 
         public static BroadcastText GetBroadcastText(uint entry)
         {
-            BroadcastText data;
-            if (BroadcastTextStore.TryGetValue(entry, out data))
-                return data;
-            return null;
+            lock (_broadcastTextLock)
+            {
+                return BroadcastTextStore.TryGetValue(entry, out BroadcastText data) ? data : null;
+            }
         }
 
         public static uint GetBroadcastTextId(string maleText, string femaleText, uint language, ushort[] emoteDelays, ushort[] emotes)
         {
-            foreach (var itr in BroadcastTextStore)
-            {
-                if (((!String.IsNullOrEmpty(maleText) && itr.Value.MaleText == maleText) ||
-                     (!String.IsNullOrEmpty(femaleText) && itr.Value.FemaleText == femaleText)) &&
-                    itr.Value.Language == language &&
-                    Enumerable.SequenceEqual(itr.Value.EmoteDelays, emoteDelays) &&
-                    Enumerable.SequenceEqual(itr.Value.Emotes, emotes))
-                {
-                    return itr.Key;
-                }
-            }
+            ushort[] safeDelays = emoteDelays ?? Array.Empty<ushort>();
+            ushort[] safeEmotes = emotes ?? Array.Empty<ushort>();
 
-            BroadcastText broadcastText = new();
-            broadcastText.Entry = BroadcastTextStore.Keys.Last() + 1;
-            broadcastText.MaleText = maleText;
-            broadcastText.FemaleText = femaleText;
-            broadcastText.Language = language;
-            broadcastText.EmoteDelays = emoteDelays;
-            broadcastText.Emotes = emotes;
-            BroadcastTextStore.Add(broadcastText.Entry, broadcastText);
-            return broadcastText.Entry;
+            lock (_broadcastTextLock)
+            {
+                foreach (var itr in BroadcastTextStore)
+                {
+                    if (((!String.IsNullOrEmpty(maleText) && itr.Value.MaleText == maleText) ||
+                         (!String.IsNullOrEmpty(femaleText) && itr.Value.FemaleText == femaleText)) &&
+                        itr.Value.Language == language &&
+                        Enumerable.SequenceEqual(itr.Value.EmoteDelays ?? Array.Empty<ushort>(), safeDelays) &&
+                        Enumerable.SequenceEqual(itr.Value.Emotes ?? Array.Empty<ushort>(), safeEmotes))
+                    {
+                        return itr.Key;
+                    }
+                }
+
+                if (BroadcastTextStore.Count >= MaxBroadcastTextEntries)
+                    return 0;
+
+                BroadcastText broadcastText = new();
+                broadcastText.Entry = BroadcastTextStore.Count > 0 ? BroadcastTextStore.Keys.Last() + 1 : 1;
+                broadcastText.MaleText = maleText;
+                broadcastText.FemaleText = femaleText;
+                broadcastText.Language = language;
+                broadcastText.EmoteDelays = safeDelays;
+                broadcastText.Emotes = safeEmotes;
+                BroadcastTextStore.Add(broadcastText.Entry, broadcastText);
+                return broadcastText.Entry;
+            }
         }
         #endregion
         #region Loading
@@ -1559,66 +1575,68 @@ namespace HermesProxy.World
                 }
             }
             // calculate distances between nodes
-            for (uint i = 0; i < TaxiPaths.Count; i++)
+            int graphRows = TaxiNodesGraph.GetLength(0);
+            int graphCols = TaxiNodesGraph.GetLength(1);
+            foreach (TaxiPath taxiPath in TaxiPaths.Values)
             {
-                if (TaxiPaths.ContainsKey(i))
+                if (taxiPath.From >= (uint)graphRows || taxiPath.To >= (uint)graphCols)
+                    continue;
+                if (!TaxiNodes.TryGetValue(taxiPath.From, out TaxiNode nodeFrom) ||
+                    !TaxiNodes.TryGetValue(taxiPath.To, out TaxiNode nodeTo))
+                    continue;
+
+                if (nodeFrom.x == 0 && nodeFrom.y == 0 && nodeFrom.z == 0)
+                    continue;
+                if (nodeTo.x == 0 && nodeTo.y == 0 && nodeTo.z == 0)
+                    continue;
+
+                float dist = 0.0f;
+
+                // save all node ids of this path
+                HashSet<uint> pathNodeList = new HashSet<uint>();
+                foreach (var itr in TaxiPathNodes)
                 {
-                    float dist = 0.0f;
-                    TaxiPath taxiPath = TaxiPaths[i];
-                    TaxiNode nodeFrom = TaxiNodes[TaxiPaths[i].From];
-                    TaxiNode nodeTo = TaxiNodes[TaxiPaths[i].To];
-
-                    if (nodeFrom.x == 0 && nodeFrom.x == 0 && nodeFrom.z == 0)
+                    TaxiPathNode pNode = itr.Value;
+                    if (pNode.pathId != taxiPath.Id)
                         continue;
-                    if (nodeTo.x == 0 && nodeTo.x == 0 && nodeTo.z == 0)
-                        continue;
-
-                    // save all node ids of this path
-                    HashSet<uint> pathNodeList = new HashSet<uint>();
-                    foreach (var itr in TaxiPathNodes)
-                    {
-                        TaxiPathNode pNode = itr.Value;
-                        if (pNode.pathId != taxiPath.Id)
-                            continue;
-                        pathNodeList.Add(pNode.Id);
-                    }
-                    // sort ids by node index
-                    IEnumerable<uint> query = pathNodeList.OrderBy(node => TaxiPathNodes[node].nodeIndex);
-                    uint curNode = 0;
-                    foreach (var itr in query)
-                    {
-                        TaxiPathNode pNode = TaxiPathNodes[itr];
-                        // calculate distance from start node
-                        if (pNode.nodeIndex == 0)
-                        {
-                            dist += (float)Math.Sqrt(Math.Pow(nodeFrom.x - pNode.x, 2) + Math.Pow(nodeFrom.y - pNode.y, 2));
-                            continue;
-                        }
-                        // set previous node
-                        if (curNode == 0)
-                        {
-                            curNode = pNode.Id;
-                            continue;
-                        }
-                        // calculate distance to previous node
-                        if (curNode != 0)
-                        {
-                            TaxiPathNode prevNode = TaxiPathNodes[curNode];
-                            curNode = pNode.Id;
-                            if (prevNode.mapId != pNode.mapId)
-                                continue;
-
-                            dist += (float)Math.Sqrt(Math.Pow(prevNode.x - pNode.x, 2) + Math.Pow(prevNode.y - pNode.y, 2));
-                        }
-                    }
-                    // calculate distance to last node
-                    if (curNode != 0) // should not happen
-                    {
-                        TaxiPathNode lastNode = TaxiPathNodes[curNode];
-                        dist += (float)Math.Sqrt(Math.Pow(nodeTo.x - lastNode.x, 2) + Math.Pow(nodeTo.y - lastNode.y, 2));
-                    }
-                    TaxiNodesGraph[TaxiPaths[i].From, TaxiPaths[i].To] = dist > 0 ? (int)dist : 0;
+                    pathNodeList.Add(pNode.Id);
                 }
+                // sort ids by node index
+                IEnumerable<uint> query = pathNodeList.OrderBy(node => TaxiPathNodes[node].nodeIndex);
+                uint curNode = 0;
+                foreach (var itr in query)
+                {
+                    TaxiPathNode pNode = TaxiPathNodes[itr];
+                    // calculate distance from start node
+                    if (pNode.nodeIndex == 0)
+                    {
+                        dist += (float)Math.Sqrt(Math.Pow(nodeFrom.x - pNode.x, 2) + Math.Pow(nodeFrom.y - pNode.y, 2));
+                        continue;
+                    }
+                    // set previous node
+                    if (curNode == 0)
+                    {
+                        curNode = pNode.Id;
+                        continue;
+                    }
+                    // calculate distance to previous node
+                    if (curNode != 0)
+                    {
+                        TaxiPathNode prevNode = TaxiPathNodes[curNode];
+                        curNode = pNode.Id;
+                        if (prevNode.mapId != pNode.mapId)
+                            continue;
+
+                        dist += (float)Math.Sqrt(Math.Pow(prevNode.x - pNode.x, 2) + Math.Pow(prevNode.y - pNode.y, 2));
+                    }
+                }
+                // calculate distance to last node
+                if (curNode != 0) // should not happen
+                {
+                    TaxiPathNode lastNode = TaxiPathNodes[curNode];
+                    dist += (float)Math.Sqrt(Math.Pow(nodeTo.x - lastNode.x, 2) + Math.Pow(nodeTo.y - lastNode.y, 2));
+                }
+                TaxiNodesGraph[taxiPath.From, taxiPath.To] = dist > 0 ? (int)dist : 0;
             }
         }
 
@@ -3131,142 +3149,94 @@ namespace HermesProxy.World
 
         public static HotfixRecord FindHotfixByRecordId(uint id, uint startId = 0)
         {
-            foreach (var record in Hotfixes)
+            lock (HotfixLock)
             {
-                if (startId > 0 && record.Value.HotfixId < startId)
-                    continue;
+                foreach (var record in Hotfixes)
+                {
+                    if (startId > 0 && record.Value.HotfixId < startId)
+                        continue;
 
-                if (record.Value.RecordId == id)
-                    return record.Value;
+                    if (record.Value.RecordId == id)
+                        return record.Value;
+                }
             }
             return null;
         }
 
+        private static HotfixRecord CreateFinalizedHotfixRecord(uint hotfixId, DB2Hash tableHash, uint recordId, Action<Framework.IO.ByteBuffer> writer)
+        {
+            var buf = new Framework.IO.ByteBuffer();
+            writer(buf);
+            var record = new HotfixRecord
+            {
+                Status = HotfixStatus.Valid,
+                TableHash = tableHash,
+                HotfixId = hotfixId,
+                UniqueId = hotfixId,
+                RecordId = recordId
+            };
+            record.SetContent(buf);
+            return record;
+        }
+
         public static void UpdateHotfix(object obj, bool remove = false)
         {
-            if (obj is ItemRecord)
+            lock (HotfixLock)
             {
-                ItemRecord item = (ItemRecord)obj;
-                HotfixRecord oldRecord = FindHotfixByRecordId((uint)item.Id, HotfixItemBegin);
-                if (oldRecord == null || oldRecord.TableHash != DB2Hash.Item)
+                if (obj is ItemRecord item)
                 {
-                    HotfixRecord record = new HotfixRecord();
-                    record.Status = HotfixStatus.Valid;
-                    record.TableHash = DB2Hash.Item;
-                    record.HotfixId = GetFirstFreeId(Hotfixes, HotfixItemBegin);
-                    record.UniqueId = record.HotfixId;
-                    record.RecordId = (uint)item.Id;
-                    WriteItemHotfix(item, record.HotfixContent);
-                    Hotfixes.Add(record.HotfixId, record);
+                    HotfixRecord oldRecord = FindHotfixByRecordId((uint)item.Id, HotfixItemBegin);
+                    uint hotfixId = (oldRecord == null || oldRecord.TableHash != DB2Hash.Item)
+                        ? GetFirstFreeId(Hotfixes, HotfixItemBegin)
+                        : oldRecord.HotfixId;
+                    Hotfixes[hotfixId] = CreateFinalizedHotfixRecord(hotfixId, DB2Hash.Item, (uint)item.Id, b => WriteItemHotfix(item, b));
                 }
-                else
+                if (obj is ItemSparseRecord sparseItem)
                 {
-                    oldRecord.HotfixContent = new();
-                    WriteItemHotfix(item, oldRecord.HotfixContent);
-                    Hotfixes[oldRecord.HotfixId] = oldRecord;
+                    HotfixRecord oldRecord = FindHotfixByRecordId((uint)sparseItem.Id, HotfixItemSparseBegin);
+                    uint hotfixId = (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemSparse)
+                        ? GetFirstFreeId(Hotfixes, HotfixItemSparseBegin)
+                        : oldRecord.HotfixId;
+                    Hotfixes[hotfixId] = CreateFinalizedHotfixRecord(hotfixId, DB2Hash.ItemSparse, (uint)sparseItem.Id, b => WriteItemSparseHotfix(sparseItem, b));
                 }
-            }
-            if (obj is ItemSparseRecord)
-            {
-                ItemSparseRecord item = (ItemSparseRecord)obj;
-                HotfixRecord oldRecord = FindHotfixByRecordId((uint)item.Id, HotfixItemSparseBegin);
-                if (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemSparse)
+                if (obj is ItemEffect effect)
                 {
-                    HotfixRecord record = new HotfixRecord();
-                    record.Status = HotfixStatus.Valid;
-                    record.TableHash = DB2Hash.ItemSparse;
-                    record.HotfixId = GetFirstFreeId(Hotfixes, HotfixItemSparseBegin);
-                    record.UniqueId = record.HotfixId;
-                    record.RecordId = (uint)item.Id;
-                    WriteItemSparseHotfix(item, record.HotfixContent);
-                    Hotfixes.Add(record.HotfixId, record);
+                    HotfixRecord oldRecord = FindHotfixByRecordId((uint)effect.Id, HotfixItemEffectBegin);
+                    if (oldRecord != null && remove && oldRecord.TableHash == DB2Hash.ItemEffect)
+                    {
+                        Hotfixes.Remove(oldRecord.HotfixId);
+                        return;
+                    }
+                    uint hotfixId = (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemEffect)
+                        ? GetFirstFreeId(Hotfixes, HotfixItemEffectBegin)
+                        : oldRecord.HotfixId;
+                    Hotfixes[hotfixId] = CreateFinalizedHotfixRecord(hotfixId, DB2Hash.ItemEffect, (uint)effect.Id, b => WriteItemEffectHotfix(effect, b));
                 }
-                else
+                if (obj is ItemAppearance appearance)
                 {
-                    oldRecord.HotfixContent = new();
-                    WriteItemSparseHotfix(item, oldRecord.HotfixContent);
-                    Hotfixes[oldRecord.HotfixId] = oldRecord;
+                    HotfixRecord oldRecord = FindHotfixByRecordId((uint)appearance.Id, HotfixItemAppearanceBegin);
+                    if (oldRecord != null && remove && oldRecord.TableHash == DB2Hash.ItemAppearance)
+                    {
+                        Hotfixes.Remove(oldRecord.HotfixId);
+                        return;
+                    }
+                    uint hotfixId = (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemAppearance)
+                        ? GetFirstFreeId(Hotfixes, HotfixItemAppearanceBegin)
+                        : oldRecord.HotfixId;
+                    Hotfixes[hotfixId] = CreateFinalizedHotfixRecord(hotfixId, DB2Hash.ItemAppearance, (uint)appearance.Id, b => WriteItemAppearanceHotfix(appearance, b));
                 }
-            }
-            if (obj is ItemEffect)
-            {
-                ItemEffect effect = (ItemEffect)obj;
-                HotfixRecord oldRecord = FindHotfixByRecordId((uint)effect.Id, HotfixItemEffectBegin);
-                if (oldRecord != null && remove && oldRecord.TableHash == DB2Hash.ItemEffect)
+                if (obj is ItemModifiedAppearance modAppearance)
                 {
-                    Hotfixes.Remove(oldRecord.HotfixId);
-                    return;
-                }
-                if (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemEffect)
-                {
-                    HotfixRecord record = new HotfixRecord();
-                    record.Status = HotfixStatus.Valid;
-                    record.TableHash = DB2Hash.ItemEffect;
-                    record.HotfixId = GetFirstFreeId(Hotfixes, HotfixItemEffectBegin);
-                    record.UniqueId = record.HotfixId;
-                    record.RecordId = (uint)effect.Id;
-                    WriteItemEffectHotfix(effect, record.HotfixContent);
-                    Hotfixes.Add(record.HotfixId, record);
-                }
-                else
-                {
-                    oldRecord.HotfixContent = new();
-                    WriteItemEffectHotfix(effect, oldRecord.HotfixContent);
-                    Hotfixes[oldRecord.HotfixId] = oldRecord;
-                }
-            }
-            if (obj is ItemAppearance)
-            {
-                ItemAppearance appearance = (ItemAppearance)obj;
-                HotfixRecord oldRecord = FindHotfixByRecordId((uint)appearance.Id, HotfixItemAppearanceBegin);
-                if (oldRecord != null && remove && oldRecord.TableHash == DB2Hash.ItemAppearance)
-                {
-                    Hotfixes.Remove(oldRecord.HotfixId);
-                    return;
-                }
-                if (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemAppearance)
-                {
-                    HotfixRecord record = new HotfixRecord();
-                    record.Status = HotfixStatus.Valid;
-                    record.TableHash = DB2Hash.ItemAppearance;
-                    record.HotfixId = GetFirstFreeId(Hotfixes, HotfixItemAppearanceBegin);
-                    record.UniqueId = record.HotfixId;
-                    record.RecordId = (uint)appearance.Id;
-                    WriteItemAppearanceHotfix(appearance, record.HotfixContent);
-                    Hotfixes.Add(record.HotfixId, record);
-                }
-                else
-                {
-                    oldRecord.HotfixContent = new();
-                    WriteItemAppearanceHotfix(appearance, oldRecord.HotfixContent);
-                    Hotfixes[oldRecord.HotfixId] = oldRecord;
-                }
-            }
-            if (obj is ItemModifiedAppearance)
-            {
-                ItemModifiedAppearance modAppearance = (ItemModifiedAppearance)obj;
-                HotfixRecord oldRecord = FindHotfixByRecordId((uint)modAppearance.Id, HotfixItemModifiedAppearanceBegin);
-                if (oldRecord != null && remove && oldRecord.TableHash == DB2Hash.ItemModifiedAppearance)
-                {
-                    Hotfixes.Remove(oldRecord.HotfixId);
-                    return;
-                }
-                if (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemModifiedAppearance)
-                {
-                    HotfixRecord record = new HotfixRecord();
-                    record.Status = HotfixStatus.Valid;
-                    record.TableHash = DB2Hash.ItemModifiedAppearance;
-                    record.HotfixId = GetFirstFreeId(Hotfixes, HotfixItemModifiedAppearanceBegin);
-                    record.UniqueId = record.HotfixId;
-                    record.RecordId = (uint)modAppearance.Id;
-                    WriteItemModifiedAppearanceHotfix(modAppearance, record.HotfixContent);
-                    Hotfixes.Add(record.HotfixId, record);
-                }
-                else
-                {
-                    oldRecord.HotfixContent = new();
-                    WriteItemModifiedAppearanceHotfix(modAppearance, oldRecord.HotfixContent);
-                    Hotfixes[oldRecord.HotfixId] = oldRecord;
+                    HotfixRecord oldRecord = FindHotfixByRecordId((uint)modAppearance.Id, HotfixItemModifiedAppearanceBegin);
+                    if (oldRecord != null && remove && oldRecord.TableHash == DB2Hash.ItemModifiedAppearance)
+                    {
+                        Hotfixes.Remove(oldRecord.HotfixId);
+                        return;
+                    }
+                    uint hotfixId = (oldRecord == null || oldRecord.TableHash != DB2Hash.ItemModifiedAppearance)
+                        ? GetFirstFreeId(Hotfixes, HotfixItemModifiedAppearanceBegin)
+                        : oldRecord.HotfixId;
+                    Hotfixes[hotfixId] = CreateFinalizedHotfixRecord(hotfixId, DB2Hash.ItemModifiedAppearance, (uint)modAppearance.Id, b => WriteItemModifiedAppearanceHotfix(modAppearance, b));
                 }
             }
         }

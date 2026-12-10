@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -278,7 +278,7 @@ namespace HermesProxy.World.Server.Packets
         public override void Write()
         {
             NumObjUpdates = (uint)ObjectUpdates.Count;
-            MapID = (ushort)_gameState.CurrentMapId;
+            MapID = (ushort)(_gameState.CurrentMapId ?? 0);
 
             _worldPacket.WriteUInt32(NumObjUpdates);
             _worldPacket.WriteUInt16(MapID);
