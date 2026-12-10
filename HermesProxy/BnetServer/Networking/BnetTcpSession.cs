@@ -1,4 +1,4 @@
-﻿// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
+// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
 // Licensed under the GNU GENERAL PUBLIC LICENSE. See LICENSE file in the project root for full license information.
 
 using Bgs.Protocol;
@@ -44,42 +44,86 @@ namespace BNetServer.Networking
             return true;
         }
 
+        private const int MaxHeaderLength = 4096;
+        private const uint MaxPayloadLength = 64 * 1024;
+        private const int MaxBufferSize = 128 * 1024;
+
         private List<byte> _currentBuffer = new List<byte>();
-        
+
         public override async Task ReadHandler(byte[] data, int receivedLength)
         {
             if (!IsOpen())
                 return;
-            
-            _currentBuffer.AddRange(data.Take(receivedLength));
+
+            if (receivedLength <= 0 || receivedLength > data.Length)
+            {
+                CloseSocket();
+                return;
+            }
+
+            if (_currentBuffer.Count + receivedLength > MaxBufferSize)
+            {
+                Log.Print(LogType.Error, $"BnetTcpSession: receive buffer exceeded limit ({MaxBufferSize}) from {GetRemoteIpEndPoint()}, closing.");
+                CloseSocket();
+                return;
+            }
+
+            _currentBuffer.AddRange(new ArraySegment<byte>(data, 0, receivedLength));
 
             await ProcessCurrentBuffer();
 
-            await AsyncRead();
+            if (IsOpen())
+                await AsyncRead();
         }
 
         private Task ProcessCurrentBuffer()
         {
-            // TODO: Current hack to ensure that we have enough data. Need to port new DH networking stack in the future
-            while (_currentBuffer.Count > 2)
+            while (_currentBuffer.Count >= 2)
             {
-                var headerLengthBuffer = _currentBuffer.Take(2).ToArray();
-                var headerLength = (ushort)IPAddress.HostToNetworkOrder(BitConverter.ToInt16(headerLengthBuffer));
+                int headerLength = (_currentBuffer[0] << 8) | _currentBuffer[1];
+                if (headerLength <= 0 || headerLength > MaxHeaderLength)
+                {
+                    Log.Print(LogType.Error, $"BnetTcpSession: invalid header length {headerLength} from {GetRemoteIpEndPoint()}, closing.");
+                    CloseSocket();
+                    return Task.CompletedTask;
+                }
 
                 if (_currentBuffer.Count < 2 + headerLength)
-                    return Task.CompletedTask; // we dont have enough buffer yet
+                    return Task.CompletedTask; // we don't have enough buffer yet
 
-                var headerBuffer = _currentBuffer.Skip(2).Take(headerLength).ToArray();
-                var header = new Header();
-                header.MergeFrom(headerBuffer);
+                var headerBuffer = new byte[headerLength];
+                _currentBuffer.CopyTo(2, headerBuffer, 0, headerLength);
+
+                Header header;
+                try
+                {
+                    header = new Header();
+                    header.MergeFrom(headerBuffer);
+                }
+                catch (Exception ex)
+                {
+                    Log.Print(LogType.Error, $"BnetTcpSession: malformed RPC header from {GetRemoteIpEndPoint()}: {ex.Message}");
+                    CloseSocket();
+                    return Task.CompletedTask;
+                }
+
+                if (header.Size > MaxPayloadLength)
+                {
+                    Log.Print(LogType.Error, $"BnetTcpSession: payload size {header.Size} exceeds limit ({MaxPayloadLength}) from {GetRemoteIpEndPoint()}, closing.");
+                    CloseSocket();
+                    return Task.CompletedTask;
+                }
 
                 int payloadLength = (int)header.Size;
+                int totalLength = 2 + headerLength + payloadLength;
 
-                if (_currentBuffer.Count < 2 + headerLength + payloadLength)
-                    return Task.CompletedTask; // we dont have enough buffer yet
+                if (_currentBuffer.Count < totalLength)
+                    return Task.CompletedTask; // we don't have enough buffer yet
 
-                var payloadBuffer = _currentBuffer.Skip(2).Skip(headerLength).Take(payloadLength).ToArray();
-                _currentBuffer.RemoveRange(0, 2 + headerLength + (int)header.Size);
+                var payloadBuffer = new byte[payloadLength];
+                if (payloadLength > 0)
+                    _currentBuffer.CopyTo(2 + headerLength, payloadBuffer, 0, payloadLength);
+                _currentBuffer.RemoveRange(0, totalLength);
 
                 var stream = new CodedInputStream(payloadBuffer);
                 if (header.ServiceId != 0xFE && header.ServiceHash != 0)
@@ -108,7 +152,7 @@ namespace BNetServer.Networking
             if (message != null)
                 buffer.WriteBytes(message.ToByteArray());
 
-            AsyncWrite(buffer.GetData());
+            _ = AsyncWrite(buffer.GetData());
         }
 
         public byte[] GetHeaderSize(Header header)
@@ -117,10 +161,6 @@ namespace BNetServer.Networking
             byte[] bytes = new byte[2];
             bytes[0] = (byte)((size >> 8) & 0xff);
             bytes[1] = (byte)(size & 0xff);
-
-            var headerSizeBytes = BitConverter.GetBytes((ushort)header.CalculateSize());
-            Array.Reverse(headerSizeBytes);
-
             return bytes;
         }
     }

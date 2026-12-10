@@ -1,4 +1,4 @@
-﻿// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
+// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
 // Licensed under the GNU GENERAL PUBLIC LICENSE. See LICENSE file in the project root for full license information.
 
 using Bgs.Protocol.Account.V1;
@@ -12,6 +12,9 @@ namespace BNetServer.Services
         [Service(ServiceRequirement.LoggedIn, OriginalHash.AccountService, 30)]
         BattlenetRpcErrorCode HandleGetAccountState(GetAccountStateRequest request, GetAccountStateResponse response)
         {
+            if (request?.Options == null)
+                return BattlenetRpcErrorCode.RpcMalformedRequest;
+
             if (request.Options.FieldPrivacyInfo)
             {
                 response.State = new AccountState();
@@ -30,9 +33,14 @@ namespace BNetServer.Services
         [Service(ServiceRequirement.LoggedIn, OriginalHash.AccountService, 31)]
         BattlenetRpcErrorCode HandleGetGameAccountState(GetGameAccountStateRequest request, GetGameAccountStateResponse response)
         {
+            if (request?.Options == null || request.GameAccountId == null)
+                return BattlenetRpcErrorCode.RpcMalformedRequest;
+
+            var gameAccounts = GetSession()?.AccountInfo?.GameAccounts;
+
             if (request.Options.FieldGameLevelInfo)
             {
-                var gameAccountInfo = GetSession().AccountInfo.GameAccounts.LookupByKey(request.GameAccountId.Low);
+                var gameAccountInfo = gameAccounts?.LookupByKey(request.GameAccountId.Low);
                 if (gameAccountInfo != null)
                 {
                     response.State = new GameAccountState();
@@ -41,18 +49,16 @@ namespace BNetServer.Services
                     response.State.GameLevelInfo.Program = 0x576f57; // "WoW" in Hex
                 }
 
-                response.Tags = new GameAccountFieldTags();
+                response.Tags ??= new GameAccountFieldTags();
                 response.Tags.GameLevelInfoTag = 0x5C46D483;
             }
 
             if (request.Options.FieldGameStatus)
             {
-                if (response.State == null)
-                    response.State = new GameAccountState();
-
+                response.State ??= new GameAccountState();
                 response.State.GameStatus = new GameStatus();
 
-                var gameAccountInfo = GetSession().AccountInfo.GameAccounts.LookupByKey(request.GameAccountId.Low);
+                var gameAccountInfo = gameAccounts?.LookupByKey(request.GameAccountId.Low);
                 if (gameAccountInfo != null)
                 {
                     response.State.GameStatus.IsSuspended = gameAccountInfo.IsBanned;
@@ -61,6 +67,7 @@ namespace BNetServer.Services
                 }
 
                 response.State.GameStatus.Program = 0x576f57; // "WoW" in Hex
+                response.Tags ??= new GameAccountFieldTags();
                 response.Tags.GameStatusTag = 0x98B75F99;
             }
 

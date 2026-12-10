@@ -1,14 +1,14 @@
-﻿// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
+// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
 // Licensed under the GNU GENERAL PUBLIC LICENSE. See LICENSE file in the project root for full license information.
 
 using Framework.Constants;
 using Framework.Logging;
+using Framework.Networking;
 using Framework.Web;
 using System;
 using System.IO;
 using System.Net;
 using System.Reflection;
-using System.Security.Cryptography.X509Certificates;
 
 namespace BNetServer
 {
@@ -17,7 +17,6 @@ namespace BNetServer
         FormInputs formInputs;
         IPEndPoint externalAddress;
         IPEndPoint localAddress;
-        X509Certificate2 certificate;
 
         LoginServiceManager() 
         {
@@ -27,30 +26,28 @@ namespace BNetServer
         public void Initialize()
         {
             int port = Framework.Settings.RestPort;
-            if (port < 0 || port > 0xFFFF)
+            if (port <= 0 || port > 0xFFFF)
             {
                 Log.Print(LogType.Error, $"Specified login service port ({port}) out of allowed range (1-65535), defaulting to 8081");
                 port = 8081;
             }
 
-            string configuredAddress = Framework.Settings.ExternalAddress;
-            IPAddress address;
-            if (!IPAddress.TryParse(configuredAddress, out address))
-            {
-                Log.Print(LogType.Error, $"Could not resolve LoginREST.ExternalAddress {configuredAddress}");
-                return;
-            }
-            externalAddress = new IPEndPoint(address, port);
+            localAddress = new IPEndPoint(IPAddress.Loopback, port);
 
-            configuredAddress = "127.0.0.1";
-            if (!IPAddress.TryParse(configuredAddress, out address))
+            string configuredAddress = Framework.Settings.ExternalAddress;
+            try
             {
-                Log.Print(LogType.Error, $"Could not resolve local address.");
-                return;
+                IPAddress resolved = NetworkUtils.ResolveOrDirectIPv64(configuredAddress);
+                externalAddress = new IPEndPoint(resolved, port);
             }
-            localAddress = new IPEndPoint(address, port);
+            catch (Exception ex)
+            {
+                Log.Print(LogType.Error, $"Could not resolve LoginREST.ExternalAddress '{configuredAddress}': {ex.Message}; falling back to loopback.");
+                externalAddress = localAddress;
+            }
 
             // set up form inputs 
+            formInputs.Inputs.Clear();
             formInputs.Type = "LOGIN_FORM";
 
             var input = new FormInput();
@@ -76,10 +73,10 @@ namespace BNetServer
 
         public IPEndPoint GetAddressForClient(IPAddress address)
         {
-            if (IPAddress.IsLoopback(address))
+            if (address != null && IPAddress.IsLoopback(address))
                 return localAddress;
 
-            return externalAddress;
+            return externalAddress ?? localAddress;
         }
 
         public FormInputs GetFormInput()

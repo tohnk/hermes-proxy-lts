@@ -68,7 +68,11 @@ namespace BNetServer.Services
         {
             if (request.AttributeKey == $"Command_RealmListRequest_v1_{GetCommandEndingForVersion()}")
             {
-                GetSession().AuthClient.WaitOrRequestRealmList();
+                var authClient = GetSession()?.AuthClient;
+                if (authClient == null)
+                    return BattlenetRpcErrorCode.UtilServerMissingRealmList;
+
+                authClient.WaitOrRequestRealmList();
 
                 GetSession().RealmManager.WriteSubRegions(response);
                 return BattlenetRpcErrorCode.Ok;
@@ -86,12 +90,12 @@ namespace BNetServer.Services
                 if (realmListTicketIdentity == null)
                     return BattlenetRpcErrorCode.UtilServerInvalidIdentityArgs;
 
-                var gameAccount = GetSession().AccountInfo.GameAccounts.LookupByKey(realmListTicketIdentity.GameAccountId);
+                var gameAccount = GetSession()?.AccountInfo?.GameAccounts?.LookupByKey(realmListTicketIdentity.GameAccountId);
                 if (gameAccount != null)
                     GetSession().GameAccountInfo = gameAccount;
             }
 
-            if (GetSession().GameAccountInfo == null)
+            if (GetSession()?.GameAccountInfo == null)
                 return BattlenetRpcErrorCode.UtilServerInvalidIdentityArgs;
             if (GetSession().GameAccountInfo.IsPermanenetlyBanned)
                 return BattlenetRpcErrorCode.GameAccountBanned;
@@ -127,12 +131,17 @@ namespace BNetServer.Services
             if (subRegion == null)
                 return BattlenetRpcErrorCode.UtilServerUnknownRealm;
 
-            var rawLastPlayedChar = GetSession().AccountMetaDataMgr.GetLastSelectedCharacter();
+            var metaDataMgr = GetSession()?.AccountMetaDataMgr;
+            var rawLastPlayedChar = metaDataMgr?.GetLastSelectedCharacter();
             if (!rawLastPlayedChar.HasValue)
                 return BattlenetRpcErrorCode.Ok;
             var lastPlayedChar = rawLastPlayedChar.Value;
 
-            GetSession().AuthClient.WaitOrRequestRealmList();
+            var authClient = GetSession()?.AuthClient;
+            if (authClient == null)
+                return BattlenetRpcErrorCode.UtilServerMissingRealmList;
+
+            authClient.WaitOrRequestRealmList();
 
             var realm = GetSession().RealmManager.GetRealms().FirstOrDefault(r => r.Name == lastPlayedChar.realmName && !r.Flags.HasFlag(RealmFlags.Offline));
             if (realm == null)
@@ -152,10 +161,11 @@ namespace BNetServer.Services
 
         BattlenetRpcErrorCode GetRealmList(Dictionary<string, Variant> Params, ClientResponse response)
         {
-            if (GetSession().GameAccountInfo == null)
+            if (GetSession()?.GameAccountInfo == null)
                 return BattlenetRpcErrorCode.UserServerBadWowAccount;
 
-            if (!GetSession().AuthClient.IsConnected())
+            var authClient = GetSession().AuthClient;
+            if (authClient == null || !authClient.IsConnected())
                 return BattlenetRpcErrorCode.UtilServerMissingRealmList;
 
             string subRegionId = "";
@@ -186,6 +196,9 @@ namespace BNetServer.Services
 
         BattlenetRpcErrorCode JoinRealm(Dictionary<string, Variant> Params, ClientResponse response)
         {
+            if (GetSession()?.GameAccountInfo == null)
+                return BattlenetRpcErrorCode.UserServerBadWowAccount;
+
             Variant realmAddress = Params.LookupByKey("Param_RealmAddress");
             if (realmAddress == null)
                 return BattlenetRpcErrorCode.WowServicesInvalidJoinTicket;

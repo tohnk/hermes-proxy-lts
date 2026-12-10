@@ -1,4 +1,4 @@
-﻿using Framework.Logging;
+using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -167,7 +167,7 @@ namespace HermesProxy.World.Client
                 failed.Reason = 30;
                 failed.BattlefieldListId = GameData.GetBattlegroundIdFromMapId(queuedMapId);
                 SendPacketToClient(failed);
-                GetSession().GameState.BattleFieldQueueTimes.Remove(hdr.Ticket.Id);
+                GetSession().GameState.BattleFieldQueueTimes.TryRemove(hdr.Ticket.Id, out _);
             }
             GetSession().GameState.StoreBattleFieldQueueType(hdr.Ticket.Id, mapId);
         }
@@ -254,7 +254,7 @@ namespace HermesProxy.World.Client
                 failed.Reason = 30;
                 failed.BattlefieldListId = GetSession().GameState.GetBattleFieldQueueType(hdr.Ticket.Id);
                 SendPacketToClient(failed);
-                GetSession().GameState.BattleFieldQueueTimes.Remove(hdr.Ticket.Id);
+                GetSession().GameState.BattleFieldQueueTimes.TryRemove(hdr.Ticket.Id, out _);
             }
             GetSession().GameState.StoreBattleFieldQueueType(hdr.Ticket.Id, battlefieldListId);
         }

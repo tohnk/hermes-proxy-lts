@@ -24,14 +24,22 @@ namespace HermesProxy.World.Server
             ChangeRealmTicketResponse response = new();
             response.Token = request.Token;
 
-            if (!GetSession().AuthClient.IsConnected() && GetSession().AuthClient.Reconnect() != AuthResult.SUCCESS)
+            var authClient = GetSession()?.AuthClient;
+            if (authClient == null || _bnetRpc == null)
+            {
+                Log.Print(LogType.Error, "Client tried CMSG_CHANGE_REALM_TICKET without an active AuthClient/BNet RPC session.");
+                response.Allow = false;
+                SendPacket(response);
+                return;
+            }
+
+            if (!authClient.IsConnected() && authClient.Reconnect() != AuthResult.SUCCESS)
             {
                 Log.Print(LogType.Error, "Failed to reconnect to auth server.");
                 response.Allow = false;
                 SendPacket(response);
                 return;
             }
-            // GetSession().AuthClient.SendRealmListUpdateRequest();
 
             _bnetRpc.SetClientSecret(request.Secret);
 

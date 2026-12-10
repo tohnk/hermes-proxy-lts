@@ -1,4 +1,4 @@
-﻿// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
+// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
 // Licensed under the GNU GENERAL PUBLIC LICENSE. See LICENSE file in the project root for full license information.
 
 using Bgs.Protocol;
@@ -14,7 +14,7 @@ namespace BNetServer.Services
         BattlenetRpcErrorCode HandleConnect(ConnectRequest request, ConnectResponse response)
         {
             if (request.ClientId != null)
-                response.ClientId.MergeFrom(request.ClientId);
+                response.ClientId = request.ClientId.Clone();
 
             response.ServerId = new ProcessId();
             response.ServerId.Label = (uint)Environment.ProcessId;

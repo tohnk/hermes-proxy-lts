@@ -1,4 +1,4 @@
-﻿using BNetServer.Services;
+using BNetServer.Services;
 using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
@@ -15,31 +15,43 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_UPDATE_ACCOUNT_DATA)]
         void HandleUpdateAccountData(UserClientUpdateAccountData data)
         {
-            GetSession().AccountDataMgr.SaveData(data.PlayerGuid, data.Time, data.DataType, data.Size, data.CompressedData);
+            var mgr = GetSession()?.AccountDataMgr;
+            if (mgr == null || mgr.Data == null || data.DataType >= (uint)mgr.Data.Length)
+                return;
+
+            mgr.SaveData(data.PlayerGuid, data.Time, data.DataType, data.Size, data.CompressedData);
         }
 
         [PacketHandler(Opcode.CMSG_REQUEST_ACCOUNT_DATA)]
         void HandleRequestAccountData(RequestAccountData data)
         {
-            if (GetSession().AccountDataMgr.Data[data.DataType] == null)
+            var mgr = GetSession()?.AccountDataMgr;
+            if (mgr == null || mgr.Data == null || data.DataType >= (uint)mgr.Data.Length)
+                return;
+
+            if (mgr.Data[data.DataType] == null)
             {
                 Log.Print(LogType.Error, $"Client requested missing account data {data.DataType}.");
-                GetSession().AccountDataMgr.Data[data.DataType] = new();
-                GetSession().AccountDataMgr.Data[data.DataType].Type = data.DataType;
-                GetSession().AccountDataMgr.Data[data.DataType].Timestamp = Time.UnixTime;
-                GetSession().AccountDataMgr.Data[data.DataType].UncompressedSize = 0;
-                GetSession().AccountDataMgr.Data[data.DataType].CompressedData = new byte[0];
+                mgr.Data[data.DataType] = new();
+                mgr.Data[data.DataType].Type = data.DataType;
+                mgr.Data[data.DataType].Timestamp = Time.UnixTime;
+                mgr.Data[data.DataType].UncompressedSize = 0;
+                mgr.Data[data.DataType].CompressedData = System.Array.Empty<byte>();
             }
 
-            GetSession().AccountDataMgr.Data[data.DataType].Guid = data.PlayerGuid;
-            UpdateAccountData update = new(GetSession().AccountDataMgr.Data[data.DataType]);
+            mgr.Data[data.DataType].Guid = data.PlayerGuid;
+            UpdateAccountData update = new(mgr.Data[data.DataType]);
             SendPacket(update);
         }
 
         [PacketHandler(Opcode.CMSG_SAVE_CUF_PROFILES)]
         void HandleUpdateAccountData(SaveCUFProfiles cuf)
         {
-            GetSession().AccountDataMgr.SaveCUFProfiles(cuf.Data);
+            var mgr = GetSession()?.AccountDataMgr;
+            if (mgr == null)
+                return;
+
+            mgr.SaveCUFProfiles(cuf.Data);
         }
     }
 }

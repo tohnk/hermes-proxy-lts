@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -268,8 +268,7 @@ namespace HermesProxy.World.Client
             invalidate.Guid = packet.ReadGuid().To128(GetSession().GameState);
             SendPacketToClient(invalidate);
 
-            if (GetSession().GameState.CachedPlayers.ContainsKey(invalidate.Guid))
-                GetSession().GameState.CachedPlayers.Remove(invalidate.Guid);
+            GetSession().GameState.CachedPlayers.TryRemove(invalidate.Guid, out _);
         }
 
         [PacketHandler(Opcode.SMSG_ZONE_UNDER_ATTACK)]

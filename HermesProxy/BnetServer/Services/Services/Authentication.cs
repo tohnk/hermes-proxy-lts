@@ -55,15 +55,20 @@ namespace BNetServer.Services
         [Service(ServiceRequirement.Unauthorized, OriginalHash.AuthenticationService, 7)]
         BattlenetRpcErrorCode HandleVerifyWebCredentials(VerifyWebCredentialsRequest verifyWebCredentialsRequest)
         {
-            if (!BnetSessionTicketStorage.SessionsByTicket.TryGetValue(verifyWebCredentialsRequest.WebCredentials.ToStringUtf8(), out var tmpSession))
+            if (verifyWebCredentialsRequest?.WebCredentials == null)
                 return BattlenetRpcErrorCode.Denied;
 
-            tmpSession.AccountInfo = new AccountInfo(tmpSession.Username);
+            if (!BnetSessionTicketStorage.TryConsumeSessionByTicket(verifyWebCredentialsRequest.WebCredentials.ToStringUtf8(), out var tmpSession))
+                return BattlenetRpcErrorCode.Denied;
 
-            if (tmpSession.AccountInfo.LoginTicketExpiry < Time.UnixTime)
+            if (tmpSession.LoginTicketExpiry > 0 && tmpSession.LoginTicketExpiry < Time.UnixTime)
             {
                 return BattlenetRpcErrorCode.TimedOut;
             }
+
+            tmpSession.AccountInfo = new AccountInfo(tmpSession.Username);
+            if (tmpSession.LoginTicketExpiry > 0)
+                tmpSession.AccountInfo.LoginTicketExpiry = (uint)tmpSession.LoginTicketExpiry;
 
             // If the account is banned, reject the logon attempt
             if (tmpSession.AccountInfo.IsBanned)

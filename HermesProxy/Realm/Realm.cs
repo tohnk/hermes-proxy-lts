@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -16,6 +16,7 @@
  */
 
 using Framework.Constants;
+using Framework.Networking;
 using Framework.Realm;
 using System;
 using System.Net;
@@ -25,18 +26,17 @@ public class Realm : IEquatable<Realm>
     public void SetName(string name)
     {
         Name = name;
-        NormalizedName = name;
-        NormalizedName = NormalizedName.Replace(" ", "");
+        NormalizedName = name?.Replace(" ", "");
     }
 
     public IPEndPoint GetAddressForClient(IPAddress clientAddr)
     {
         IPAddress realmIp;
 
-        if (IPAddress.IsLoopback(clientAddr))
-            realmIp = IPAddress.Parse("127.0.0.1");
+        if (clientAddr != null && IPAddress.IsLoopback(clientAddr))
+            realmIp = IPAddress.Loopback;
         else
-            realmIp = IPAddress.Parse(Framework.Settings.ExternalAddress);
+            realmIp = NetworkUtils.ResolveOrDirectIPv64(Framework.Settings.ExternalAddress);
 
         IPEndPoint endpoint = new IPEndPoint(realmIp, Framework.Settings.RealmPort);
 
@@ -56,14 +56,17 @@ public class Realm : IEquatable<Realm>
 
     public override bool Equals(object obj)
     {
-        return obj != null && obj is Realm && Equals((Realm)obj);
+        return obj is Realm other && Equals(other);
     }
 
     public bool Equals(Realm other)
     {
-        return other.ExternalAddress.Equals(ExternalAddress)
+        if (other == null)
+            return false;
+
+        return string.Equals(other.ExternalAddress, ExternalAddress, StringComparison.Ordinal)
             && other.Port == Port
-            && other.Name == Name
+            && string.Equals(other.Name, Name, StringComparison.Ordinal)
             && other.Type == Type
             && other.Flags == Flags
             && other.CharacterCount == CharacterCount

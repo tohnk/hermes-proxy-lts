@@ -1,4 +1,4 @@
-﻿using HermesProxy.World.Enums;
+using HermesProxy.World.Enums;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -11,6 +11,58 @@ using Framework.Logging;
 
 namespace HermesProxy.World.Server
 {
+    internal static class AccountDataPathHelper
+    {
+        public static string SanitizeSegment(string segment)
+        {
+            if (string.IsNullOrWhiteSpace(segment))
+                return "_";
+
+            var invalid = Path.GetInvalidFileNameChars();
+            var sb = new StringBuilder(segment.Length);
+            foreach (char c in segment.Trim())
+            {
+                if (c == '/' || c == '\\' || c == ':' || c < 0x20 || Array.IndexOf(invalid, c) >= 0)
+                    sb.Append('_');
+                else
+                    sb.Append(c);
+            }
+
+            string sanitized = sb.ToString();
+            while (sanitized.Contains("..", StringComparison.Ordinal))
+                sanitized = sanitized.Replace("..", "_", StringComparison.Ordinal);
+            sanitized = sanitized.Trim('.');
+            if (string.IsNullOrEmpty(sanitized))
+                return "_";
+
+            return sanitized;
+        }
+
+        public static string ResolveSafeDirectory(params string[] segments)
+        {
+            string root = Path.GetFullPath("AccountData");
+            string rootPrefix = root.EndsWith(Path.DirectorySeparatorChar)
+                ? root
+                : root + Path.DirectorySeparatorChar;
+
+            string current = root;
+            foreach (string seg in segments)
+                current = Path.Combine(current, SanitizeSegment(seg));
+
+            string full = Path.GetFullPath(current);
+            if (!full.StartsWith(rootPrefix, StringComparison.Ordinal) &&
+                !string.Equals(full, root, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("AccountData path escaped base directory.");
+            }
+
+            if (!Directory.Exists(full))
+                Directory.CreateDirectory(full);
+
+            return full;
+        }
+    }
+
     public class AccountMetaDataManager
     {
         private const string LAST_CHARACTER_FILE = "last_character.txt";
@@ -22,24 +74,14 @@ namespace HermesProxy.World.Server
 
         private string GetAccountMetaDataDirectory()
         {
-            string path = Path.GetFullPath(Path.Combine("AccountData", _accountName));
-
-            if (!Directory.Exists(path))
-                Directory.CreateDirectory(path);
-
-            return path;
+            return AccountDataPathHelper.ResolveSafeDirectory(_accountName);
         }
 
         private string GetAccountCharacterMetaDataDirectory(string realm, string characterName)
         {
-            string path = Path.GetFullPath(Path.Combine("AccountData", _accountName, realm, characterName));
-
-            if (!Directory.Exists(path))
-                Directory.CreateDirectory(path);
-
-            return path;
+            return AccountDataPathHelper.ResolveSafeDirectory(_accountName, realm, characterName);
         }
-        
+
         public AccountMetaDataManager(string accountName)
         {
             _accountName = accountName;
@@ -51,15 +93,20 @@ namespace HermesProxy.World.Server
             if (!File.Exists(path))
                 return null;
 
-            var rawContent = File.ReadAllText(path, Encoding.UTF8);
+            var rawContent = File.ReadAllText(path, Encoding.UTF8).Trim();
+            if (string.IsNullOrEmpty(rawContent))
+                return null;
+
             var content = rawContent.Split(',');
-            if (content.Length != 4)
+            if (content.Length != 4 ||
+                !ulong.TryParse(content[2], out ulong charLowerGuid) ||
+                !long.TryParse(content[3], out long lastLoginUnixSec))
             {
-                Log.Print(LogType.Error, $"Invalid split size in 'GetLastSelectedCharacter' for account '{_accountName}'");
+                Log.Print(LogType.Error, $"Invalid content in 'GetLastSelectedCharacter' for account '{_accountName}'");
                 return null;
             }
-            
-            return (content[0], content[1], ulong.Parse(content[3]), long.Parse(content[2]));
+
+            return (content[0], content[1], charLowerGuid, lastLoginUnixSec);
         }
 
         public void SaveLastSelectedCharacter(string realmName, string charName, ulong charLowerGuid, long lastLoginUnixSec)
@@ -67,7 +114,9 @@ namespace HermesProxy.World.Server
             var dir = GetAccountMetaDataDirectory();
             var path = Path.Combine(dir, LAST_CHARACTER_FILE);
 
-            File.WriteAllText(path, $"{realmName},{charName},{charLowerGuid},{lastLoginUnixSec}", Encoding.UTF8);
+            string safeRealm = (realmName ?? string.Empty).Replace(',', ' ').Replace('\r', ' ').Replace('\n', ' ');
+            string safeChar = (charName ?? string.Empty).Replace(',', ' ').Replace('\r', ' ').Replace('\n', ' ');
+            File.WriteAllText(path, $"{safeRealm},{safeChar},{charLowerGuid},{lastLoginUnixSec}", Encoding.UTF8);
             Log.Print(LogType.Debug, $"Saved last selected char in '{path}'");
         }
 
@@ -83,14 +132,19 @@ namespace HermesProxy.World.Server
             foreach (var entry in charOrderList)
             {
                 var charOrderInfo = entry.Split(',');
+                if (charOrderInfo.Length < 3)
+                    continue;
+
                 string savedRealm = charOrderInfo[0];
 
                 // skip different realm (not needed?)
                 if (savedRealm != realmName)
                     continue;
 
-                byte position = byte.Parse(charOrderInfo[1]);
-                ulong guidLow = ulong.Parse(charOrderInfo[2]);
+                if (!byte.TryParse(charOrderInfo[1], out byte position) ||
+                    !ulong.TryParse(charOrderInfo[2], out ulong guidLow))
+                    continue;
+
                 if (guidLow == charGuid.Low)
                     return position;
             }
@@ -110,9 +164,13 @@ namespace HermesProxy.World.Server
                 foreach (var entry in charOrderList)
                 {
                     var charOrderInfo = entry.Split(',');
+                    if (charOrderInfo.Length < 3)
+                        continue;
+
                     string savedRealm = charOrderInfo[0];
-                    byte position = byte.Parse(charOrderInfo[1]);
-                    ulong guidLow = ulong.Parse(charOrderInfo[2]);
+                    if (!byte.TryParse(charOrderInfo[1], out byte position) ||
+                        !ulong.TryParse(charOrderInfo[2], out ulong guidLow))
+                        continue;
 
                     if (!characterPositionsList.ContainsKey(savedRealm))
                     {
@@ -127,8 +185,7 @@ namespace HermesProxy.World.Server
                             continue;
 
                         // change existing positions from file
-                        byte newPosition;
-                        if (changedPositionsList.TryGetValue(guidLow, out newPosition))
+                        if (changedPositionsList.TryGetValue(guidLow, out byte newPosition))
                         {
                             position = newPosition;
                         }
@@ -154,14 +211,15 @@ namespace HermesProxy.World.Server
                 }
             }
 
-            File.WriteAllText(path, "");
+            var outputLines = new List<string>();
             foreach (var posRealm in characterPositionsList)
             {
                 foreach (var pos in posRealm.Value)
                 {
-                    File.AppendAllLines(path, new[] { $"{posRealm.Key},{pos.Value},{pos.Key}" }, Encoding.UTF8);
+                    outputLines.Add($"{posRealm.Key},{pos.Value},{pos.Key}");
                 }
             }
+            File.WriteAllLines(path, outputLines, Encoding.UTF8);
             Log.Print(LogType.Debug, $"Characters order saved in '{path}'");
         }
 
@@ -185,9 +243,12 @@ namespace HermesProxy.World.Server
             if (!File.Exists(path))
                 return new List<uint>();
 
-            List<string> lines = File.ReadAllLines(path).ToList();
-
-            var completedQuestIds = lines.Select(x => uint.Parse(x.Split(',').FirstOrDefault() ?? "0")).ToList();
+            var completedQuestIds = new List<uint>();
+            foreach (var line in File.ReadAllLines(path))
+            {
+                if (uint.TryParse(line.Split(',').FirstOrDefault(), out uint questId))
+                    completedQuestIds.Add(questId);
+            }
             return completedQuestIds;
         }
 
@@ -205,9 +266,12 @@ namespace HermesProxy.World.Server
             var dir = GetAccountCharacterMetaDataDirectory(realmName, charName);
             var path = Path.Combine(dir, COMPLETED_QUESTS_FILE);
 
+            if (!File.Exists(path))
+                return;
+
             string needle = questId.ToString();
             List<string> lines = File.ReadAllLines(path).ToList();
-            lines.RemoveAll(l => l.Split(',').FirstOrDefault()?.Equals(needle) ?? false);
+            lines.RemoveAll(l => l.Split(',').FirstOrDefault()?.Equals(needle, StringComparison.Ordinal) ?? false);
             File.WriteAllLines(path, lines);
         }
 
@@ -233,10 +297,17 @@ namespace HermesProxy.World.Server
                 return fallback; // Default fallback
             }
 
-            var jsonString = File.ReadAllText(path, Encoding.UTF8);
-            var loadedJson = JsonSerializer.Deserialize<PlayerSettings.InternalStorage>(jsonString);
-
-            return loadedJson;
+            try
+            {
+                var jsonString = File.ReadAllText(path, Encoding.UTF8);
+                var loadedJson = JsonSerializer.Deserialize<PlayerSettings.InternalStorage>(jsonString);
+                return loadedJson ?? new PlayerSettings.InternalStorage();
+            }
+            catch (Exception ex)
+            {
+                Log.Print(LogType.Warn, $"Failed to load character settings from '{path}': {ex.Message}");
+                return new PlayerSettings.InternalStorage();
+            }
         }
     }
     
@@ -250,14 +321,16 @@ namespace HermesProxy.World.Server
     }
     public class AccountDataManager
     {
+        private const int MaxAccountDataFileSize = 16 * 1024 * 1024;
+
         public AccountData[] Data;
         string _accountName;
         string _realmName;
-        
+
         public AccountDataManager(string accountName, string realmName)
         {
             _accountName = accountName;
-            _realmName = realmName.Trim();
+            _realmName = (realmName ?? string.Empty).Trim();
         }
 
         public static bool IsGlobalDataType(uint type)
@@ -276,12 +349,7 @@ namespace HermesProxy.World.Server
 
         public string GetAccountDataDirectory()
         {
-            string path = Path.GetFullPath(Path.Combine("AccountData", _accountName, _realmName));
-
-            if (!Directory.Exists(path))
-                Directory.CreateDirectory(path);
-
-            return path;
+            return AccountDataPathHelper.ResolveSafeDirectory(_accountName, _realmName);
         }
 
         public string GetFullFileName(WowGuid128 guid, uint type)
@@ -309,41 +377,68 @@ namespace HermesProxy.World.Server
 
         public AccountData LoadData(WowGuid128 guid, uint type)
         {
-            AccountData data = null;
             string fileName = GetFullFileName(guid, type);
+            if (!File.Exists(fileName))
+                return null;
 
-            if (File.Exists(fileName))
+            try
             {
-                using (FileStream file = File.OpenRead(GetFullFileName(guid, type)))
+                using FileStream file = File.OpenRead(fileName);
+                using BinaryReader reader = new BinaryReader(file);
+
+                if (file.Length < 36)
                 {
-                    using (BinaryReader reader = new BinaryReader(File.OpenRead(GetFullFileName(guid, type))))
-                    {
-                        data = new();
-                        ulong guidLow = reader.ReadUInt64();
-                        ulong guidHigh = reader.ReadUInt64();
-                        data.Guid = new WowGuid128(guidHigh, guidLow);
-
-                        if (!IsGlobalDataType(type))
-                            System.Diagnostics.Trace.Assert(guid == data.Guid);
-
-                        data.Timestamp = reader.ReadInt64();
-                        data.Type = reader.ReadUInt32();
-                        System.Diagnostics.Trace.Assert(type == data.Type);
-                        data.UncompressedSize = reader.ReadUInt32();
-
-                        int compressedSize = reader.ReadInt32();
-                        data.CompressedData = reader.ReadBytes(compressedSize);
-                    }
+                    Log.Print(LogType.Warn, $"Corrupted account data file '{fileName}' (too short).");
+                    return null;
                 }
+
+                var data = new AccountData();
+                ulong guidLow = reader.ReadUInt64();
+                ulong guidHigh = reader.ReadUInt64();
+                data.Guid = new WowGuid128(guidHigh, guidLow);
+
+                if (!IsGlobalDataType(type) && guid != data.Guid)
+                {
+                    Log.Print(LogType.Warn, $"Account data GUID mismatch in '{fileName}'.");
+                    return null;
+                }
+
+                data.Timestamp = reader.ReadInt64();
+                data.Type = reader.ReadUInt32();
+                if (type != data.Type)
+                {
+                    Log.Print(LogType.Warn, $"Account data type mismatch in '{fileName}' (expected {type}, found {data.Type}).");
+                    return null;
+                }
+
+                data.UncompressedSize = reader.ReadUInt32();
+
+                int compressedSize = reader.ReadInt32();
+                long remaining = file.Length - file.Position;
+                if (compressedSize < 0 || compressedSize > remaining || compressedSize > MaxAccountDataFileSize)
+                {
+                    Log.Print(LogType.Warn, $"Invalid compressedSize {compressedSize} in '{fileName}' (remaining {remaining}).");
+                    return null;
+                }
+
+                data.CompressedData = reader.ReadBytes(compressedSize);
+                if (data.CompressedData.Length != compressedSize)
+                    return null;
+
+                return data;
             }
-            
-            return data;
+            catch (Exception ex)
+            {
+                Log.Print(LogType.Warn, $"Failed to read account data file '{fileName}': {ex.Message}");
+                return null;
+            }
         }
 
         public void SaveData(WowGuid128 guid, long timestamp, uint type, uint uncompressedSize, byte[] compressedData)
         {
-            if (compressedData == null)
+            if (compressedData == null || Data == null || type >= (uint)Data.Length)
                 return;
+
             if (Data[type] == null)
                 Data[type] = new();
 
@@ -368,23 +463,17 @@ namespace HermesProxy.World.Server
         public byte[] LoadCUFProfiles()
         {
             string fileName = Path.Combine(GetAccountDataDirectory(), "cuf.bin");
-
             if (File.Exists(fileName))
-            {
-                using (FileStream file = File.OpenRead(fileName))
-                {
-                    using (BinaryReader reader = new BinaryReader(file))
-                    {
-                        return File.ReadAllBytes(fileName);
-                    }
-                }
-            }
+                return File.ReadAllBytes(fileName);
 
             return new byte[4];
         }
 
         public void SaveCUFProfiles(byte[] data)
         {
+            if (data == null)
+                return;
+
             string fileName = Path.Combine(GetAccountDataDirectory(), "cuf.bin");
 
             using (BinaryWriter writer = new BinaryWriter(File.Open(fileName, FileMode.Create)))

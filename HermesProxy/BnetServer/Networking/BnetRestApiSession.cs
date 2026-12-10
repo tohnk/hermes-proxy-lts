@@ -1,4 +1,4 @@
-﻿// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
+// Copyright (c) CypherCore <http://github.com/CypherCore> All rights reserved.
 // Licensed under the GNU GENERAL PUBLIC LICENSE. See LICENSE file in the project root for full license information.
 
 using Framework.Constants;
@@ -32,7 +32,7 @@ namespace BNetServer.Networking
         public override async Task ReadHandler(byte[] data, int receivedLength)
         {
             var httpRequest = HttpHelper.ParseRequest(data, receivedLength);
-            if (httpRequest == null || !RequestRouter(httpRequest))
+            if (httpRequest == null || !await RequestRouter(httpRequest))
             {
                 CloseSocket();
                 return;
@@ -41,43 +41,57 @@ namespace BNetServer.Networking
             await AsyncRead(); // Read next request
         }
 
-        public bool RequestRouter(HttpHeader httpRequest)
+        public async Task<bool> RequestRouter(HttpHeader httpRequest)
         {
-            if (!httpRequest.Path.StartsWith(BNET_SERVER_BASE_PATH))
+            if (string.IsNullOrEmpty(httpRequest.Path) || !httpRequest.Path.StartsWith(BNET_SERVER_BASE_PATH, StringComparison.Ordinal))
             {
-                SendEmptyResponse(HttpCode.NotFound);
+                await SendEmptyResponse(HttpCode.NotFound);
                 return false;
             }
 
             string path = httpRequest.Path.Substring(BNET_SERVER_BASE_PATH.Length);
             string[] pathElements = path.Split('/');
 
-            switch (pathElements[0], httpRequest.Method) 
+            switch (pathElements[0], httpRequest.Method)
             {
                 case ("login", "GET"):
-                    SendResponse(HttpCode.Ok, LoginServiceManager.Instance.GetFormInput());
+                    await SendResponse(HttpCode.Ok, LoginServiceManager.Instance.GetFormInput());
                     return true;
                 case ("login", "POST"):
-                    HandleLoginRequest(pathElements, httpRequest);
+                    await HandleLoginRequest(pathElements, httpRequest);
                     return true;
                 default:
-                    SendEmptyResponse(HttpCode.NotFound);
+                    await SendEmptyResponse(HttpCode.NotFound);
                     return false;
-            };
+            }
         }
 
         public Task HandleLoginRequest(string[] pathElements, HttpHeader request)
         {
+            if (pathElements == null || pathElements.Length < 4)
+                return SendEmptyResponse(HttpCode.BadRequest);
+
+            string platform = pathElements[1];
+            if (platform != "Win" && platform != "Wn64" && platform != "Mc64" && platform != "MacA")
+                return SendEmptyResponse(HttpCode.BadRequest);
+
+            if (!uint.TryParse(pathElements[2], out uint build))
+                return SendEmptyResponse(HttpCode.BadRequest);
+
+            string locale = pathElements[3];
+            if (!LocaleChecker.IsValidLocale(locale))
+                return SendEmptyResponse(HttpCode.BadRequest);
+
             LogonData loginForm = Json.CreateObject<LogonData>(request.Content);
-            if (loginForm == null)
-                return SendEmptyResponse(HttpCode.InternalServerError);
+            if (loginForm == null || loginForm.Inputs == null)
+                return SendEmptyResponse(HttpCode.BadRequest);
 
             HermesProxy.GlobalSessionData globalSession = new();
 
             // Format: "login/$platform/$build/$locale/"
-            globalSession.OS = pathElements[1];
-            globalSession.Build = uint.Parse(pathElements[2]);
-            globalSession.Locale = pathElements[3];
+            globalSession.OS = platform;
+            globalSession.Build = build;
+            globalSession.Locale = locale;
 
             // Should never happen. Session.HandleLogon checks version already
             if (Framework.Settings.ClientBuild != (ClientVersionBuild) globalSession.Build)
@@ -88,12 +102,18 @@ namespace BNetServer.Networking
 
             foreach (var field in loginForm.Inputs)
             {
+                if (field == null || field.Value == null)
+                    continue;
+
                 switch (field.Id)
                 {
                     case "account_name": login = field.Value.Trim().ToUpperInvariant(); break;
                     case "password": password = field.Value; break;
                 }
             }
+
+            if (string.IsNullOrEmpty(login) || login.Length > 255)
+                return SendAuthError(AuthResult.FAIL_UNKNOWN_ACCOUNT);
 
             globalSession.AuthClient = new(globalSession);
             AuthResult response = globalSession.AuthClient.ConnectToAuthServer(login, password, globalSession.Locale);
@@ -112,6 +132,7 @@ namespace BNetServer.Networking
                 string loginTicket = TICKET_PREFIX + ticket.ToHexString();
 
                 globalSession.LoginTicket = loginTicket;
+                globalSession.LoginTicketExpiry = Time.UnixTime + 10000;
                 globalSession.Username = login;
                 globalSession.AccountMetaDataMgr = new AccountMetaDataManager(login);
                 BnetSessionTicketStorage.AddNewSessionByName(login, globalSession);
@@ -148,7 +169,7 @@ namespace BNetServer.Networking
 
         async Task SendEmptyResponse(HttpCode code)
         {
-            await SendResponse<object>(code, new{});
+            await AsyncWrite(HttpHelper.CreateResponse(code, "{}", closeConnection: true));
         }
     }
 }

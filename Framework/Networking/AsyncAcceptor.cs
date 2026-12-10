@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -19,6 +19,7 @@ using Framework.Logging;
 using System;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Tasks;
 
 namespace Framework.Networking
 {
@@ -42,6 +43,7 @@ namespace Framework.Networking
 
             try
             {
+                _closed = false;
                 _listener = new TcpListener(bindIP, port);
                 _listener.Start();
             }
@@ -54,41 +56,65 @@ namespace Framework.Networking
             return true;
         }
 
-        public async void AsyncAcceptSocket(SocketAcceptDelegate mgrHandler)
+        public void AsyncAcceptSocket(SocketAcceptDelegate mgrHandler)
         {
-            try
-            {
-                var _socket = await _listener.AcceptSocketAsync();
-                if (_socket != null)
-                {
-                    mgrHandler(_socket);
-
-                    if (!_closed)
-                        AsyncAcceptSocket(mgrHandler);
-                }
-            }
-            catch (ObjectDisposedException ex)
-            {
-                Log.outException(ex);
-            }
+            _ = AcceptLoopAsync(socket => mgrHandler(socket));
         }
 
-        public async void AsyncAccept<T>() where T : ISocket
+        public void AsyncAccept<T>() where T : ISocket
         {
-            try
+            _ = AcceptLoopAsync(socket =>
             {
-                var socket = await _listener.AcceptSocketAsync();
-                if (socket != null)
-                {
-                    T newSocket = (T)Activator.CreateInstance(typeof(T), socket);
-                    newSocket.Accept();
+                T newSocket = (T)Activator.CreateInstance(typeof(T), socket);
+                newSocket.Accept();
+            });
+        }
 
-                    if (!_closed)
-                        AsyncAccept<T>();
+        async Task AcceptLoopAsync(Action<Socket> onAccept)
+        {
+            while (!_closed)
+            {
+                Socket socket = null;
+                try
+                {
+                    socket = await _listener.AcceptSocketAsync();
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException ex)
+                {
+                    if (_closed)
+                        break;
+
+                    Log.Print(LogType.Network, $"AsyncAcceptor transient accept error: {ex.Message}");
+                    await Task.Delay(50);
+                    continue;
+                }
+                catch (Exception ex)
+                {
+                    if (_closed)
+                        break;
+
+                    Log.outException(ex);
+                    await Task.Delay(50);
+                    continue;
+                }
+
+                if (socket == null)
+                    continue;
+
+                try
+                {
+                    onAccept(socket);
+                }
+                catch (Exception ex)
+                {
+                    Log.outException(ex);
+                    try { socket.Dispose(); } catch { }
                 }
             }
-            catch (ObjectDisposedException)
-            { }
         }
 
         public void Close()
@@ -97,6 +123,14 @@ namespace Framework.Networking
                 return;
 
             _closed = true;
+            try
+            {
+                _listener?.Stop();
+            }
+            catch (Exception ex)
+            {
+                Log.outException(ex);
+            }
         }
     }
 }
