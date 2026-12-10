@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -178,5 +178,106 @@ namespace HermesProxy.World.Enums
         InstanceChat = 66,
         InstanceChatLeader = 67,
         Addon = byte.MaxValue
+    }
+
+    public static class ChatMessageTypeHelper
+    {
+        public static bool TryConvertModernToVanilla(ChatMessageTypeModern modern, bool isInBattleground, out ChatMessageTypeVanilla vanilla)
+        {
+            switch (modern)
+            {
+                case ChatMessageTypeModern.InstanceChat:
+                    vanilla = isInBattleground ? ChatMessageTypeVanilla.Battleground : ChatMessageTypeVanilla.Party;
+                    return true;
+                case ChatMessageTypeModern.InstanceChatLeader:
+                    vanilla = isInBattleground ? ChatMessageTypeVanilla.BattlegroundLeader : ChatMessageTypeVanilla.Party;
+                    return true;
+                case ChatMessageTypeModern.PartyLeader:
+                    vanilla = ChatMessageTypeVanilla.Party;
+                    return true;
+                case ChatMessageTypeModern.Whisper2:
+                case ChatMessageTypeModern.BnWhisper:
+                    vanilla = ChatMessageTypeVanilla.Whisper;
+                    return true;
+                default:
+                    if (Enum.IsDefined(typeof(ChatMessageTypeModern), modern) &&
+                        Enum.TryParse(modern.ToString(), out vanilla))
+                        return true;
+                    vanilla = default;
+                    return false;
+            }
+        }
+
+        public static bool TryConvertModernToWotLK(ChatMessageTypeModern modern, bool isInBattleground, out ChatMessageTypeWotLK wotlk)
+        {
+            switch (modern)
+            {
+                case ChatMessageTypeModern.InstanceChat:
+                    wotlk = isInBattleground ? ChatMessageTypeWotLK.Battleground : ChatMessageTypeWotLK.Party;
+                    return true;
+                case ChatMessageTypeModern.InstanceChatLeader:
+                    wotlk = isInBattleground ? ChatMessageTypeWotLK.BattlegroundLeader : ChatMessageTypeWotLK.PartyLeader;
+                    return true;
+                case ChatMessageTypeModern.Whisper2:
+                    wotlk = ChatMessageTypeWotLK.Whisper;
+                    return true;
+                case ChatMessageTypeModern.BnWhisper:
+                    wotlk = ChatMessageTypeWotLK.BattleNet;
+                    return true;
+                default:
+                    if (Enum.IsDefined(typeof(ChatMessageTypeModern), modern) &&
+                        Enum.TryParse(modern.ToString(), out wotlk))
+                        return true;
+                    wotlk = default;
+                    return false;
+            }
+        }
+
+        public static bool TryConvertVanillaToModern(ChatMessageTypeVanilla vanilla, out ChatMessageTypeModern modern)
+        {
+            if (Enum.IsDefined(typeof(ChatMessageTypeVanilla), vanilla) &&
+                Enum.TryParse(vanilla.ToString(), out modern))
+                return true;
+
+            modern = default;
+            return false;
+        }
+
+        public static bool TryConvertWotLKToModern(ChatMessageTypeWotLK wotlk, out ChatMessageTypeModern modern)
+        {
+            switch (wotlk)
+            {
+                case ChatMessageTypeWotLK.WhisperForeign:
+                    modern = ChatMessageTypeModern.Whisper2;
+                    return true;
+                case ChatMessageTypeWotLK.BattleNet:
+                    modern = ChatMessageTypeModern.BnWhisper;
+                    return true;
+                case ChatMessageTypeWotLK.ArenaPoints:
+                    modern = ChatMessageTypeModern.System;
+                    return true;
+                default:
+                    if (Enum.IsDefined(typeof(ChatMessageTypeWotLK), wotlk) &&
+                        Enum.TryParse(wotlk.ToString(), out modern))
+                        return true;
+                    modern = default;
+                    return false;
+            }
+        }
+
+        public static ChatFlags ConvertChatTagToFlags(ChatTag tag)
+        {
+            switch (tag)
+            {
+                case ChatTag.AFK:
+                    return ChatFlags.AFK;
+                case ChatTag.DND:
+                    return ChatFlags.DND;
+                case ChatTag.GM:
+                    return ChatFlags.GM;
+                default:
+                    return ChatFlags.None;
+            }
+        }
     }
 }

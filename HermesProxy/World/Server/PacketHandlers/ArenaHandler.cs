@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -15,8 +15,12 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_ARENA_TEAM_ROSTER)]
         void HandleArenaTeamRoster(ArenaTeamRosterRequest arena)
         {
+            uint[] teamIds = GetSession().GameState.CurrentArenaTeamIds;
+            if (arena.TeamIndex >= teamIds.Length)
+                return;
+
             if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180) ||
-                GetSession().GameState.CurrentArenaTeamIds[arena.TeamIndex] == 0)
+                teamIds[arena.TeamIndex] == 0)
             {
                 ArenaTeamRosterResponse response = new ArenaTeamRosterResponse();
                 response.TeamSize = ModernVersion.GetArenaTeamSizeFromIndex(arena.TeamIndex);
@@ -25,11 +29,11 @@ namespace HermesProxy.World.Server
             else
             {
                 WorldPacket packet = new WorldPacket(Opcode.CMSG_ARENA_TEAM_QUERY);
-                packet.WriteUInt32(GetSession().GameState.CurrentArenaTeamIds[arena.TeamIndex]);
+                packet.WriteUInt32(teamIds[arena.TeamIndex]);
                 SendPacketToServer(packet);
 
                 WorldPacket packet2 = new WorldPacket(Opcode.CMSG_ARENA_TEAM_ROSTER);
-                packet2.WriteUInt32(GetSession().GameState.CurrentArenaTeamIds[arena.TeamIndex]);
+                packet2.WriteUInt32(teamIds[arena.TeamIndex]);
                 SendPacketToServer(packet2);
             }
         }
@@ -37,6 +41,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_ARENA_TEAM_QUERY)]
         void HandleArenaTeamQuery(ArenaTeamQuery arena)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             ArenaTeamData team;
             if (GetSession().GameState.ArenaTeams.TryGetValue(arena.TeamId, out team))
             {
@@ -58,6 +65,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_BATTLEMASTER_JOIN_ARENA)]
         void HandleBattlematerJoinArena(BattlemasterJoinArena join)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_BATTLEMASTER_JOIN_ARENA);
             packet.WriteGuid(join.Guid.To64());
             packet.WriteUInt8(join.TeamIndex);
@@ -69,6 +79,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_BATTLEMASTER_JOIN_SKIRMISH)]
         void HandleBattlematerJoinSkirmish(BattlemasterJoinSkirmish join)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_BATTLEMASTER_JOIN_ARENA);
             packet.WriteGuid(join.Guid.To64());
             packet.WriteUInt8(join.TeamSize);
@@ -81,6 +94,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_ARENA_TEAM_LEADER)]
         void HandleArenaUnimplemented(ArenaTeamRemove arena)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(arena.GetUniversalOpcode());
             packet.WriteUInt32(arena.TeamId);
             packet.WriteCString(GetSession().GameState.GetPlayerName(arena.PlayerGuid));
@@ -91,6 +107,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_ARENA_TEAM_LEAVE)]
         void HandleArenaTeamLeave(ArenaTeamLeave arena)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(arena.GetUniversalOpcode());
             packet.WriteUInt32(arena.TeamId);
             SendPacketToServer(packet);
@@ -100,6 +119,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_ARENA_TEAM_DECLINE)]
         void HandleArenaTeamInviteResponse(ArenaTeamAccept arena)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(arena.GetUniversalOpcode());
             SendPacketToServer(packet);
         }

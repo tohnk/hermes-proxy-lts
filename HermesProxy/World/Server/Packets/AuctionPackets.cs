@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -22,6 +22,7 @@ using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace HermesProxy.World.Server.Packets
 {
@@ -36,12 +37,13 @@ namespace HermesProxy.World.Server.Packets
             _worldPacket.WriteBit(OpenForBusiness);
             _worldPacket.FlushBits();
         }
+
         public WowGuid128 Guid;
         public uint AuctionHouseID;
         public bool OpenForBusiness = true;
     }
 
-    class AuctionListBidderItems : ClientPacket
+    public class AuctionListBidderItems : ClientPacket
     {
         public AuctionListBidderItems(WorldPacket packet) : base(packet) { }
 
@@ -53,8 +55,11 @@ namespace HermesProxy.World.Server.Packets
             uint auctionIDCount = _worldPacket.ReadBits<uint>(7);
             _worldPacket.ResetBitPos();
 
+            if ((long)auctionIDCount * sizeof(uint) > _worldPacket.GetRemainingBytes())
+                throw new InvalidDataException($"AuctionListBidderItems count {auctionIDCount} exceeds remaining packet bytes.");
+
             for (var i = 0; i < auctionIDCount; ++i)
-                AuctionItemIDs[i] = _worldPacket.ReadUInt32();
+                AuctionItemIDs.Add(_worldPacket.ReadUInt32());
         }
 
         public WowGuid128 Auctioneer;

@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -61,30 +61,47 @@ namespace HermesProxy.World.Client
             ReadExtraQuestInfo(packet, quest.Rewards, false);
 
             var emoteCount = packet.ReadUInt32();
-            for (var i = 0; i < emoteCount; i++)
+            for (var i = 0; i < emoteCount && packet.CanRead(); i++)
             {
-                quest.DescEmotes[i].Type = packet.ReadUInt32();
-                quest.DescEmotes[i].Delay = packet.ReadUInt32();
+                uint type = packet.ReadUInt32();
+                uint delay = packet.ReadUInt32();
+                if (i < quest.DescEmotes.Length)
+                {
+                    quest.DescEmotes[i].Type = type;
+                    quest.DescEmotes[i].Delay = delay;
+                }
             }
             SendPacketToClient(quest);
         }
 
-        void ReadExtraQuestInfo(WorldPacket packet, QuestRewards rewards, bool readFlags)
+        public static void ReadExtraQuestInfo(WorldPacket packet, QuestRewards rewards, bool readFlags)
         {
-            rewards.ChoiceItemCount = packet.ReadUInt32();
-            for (var i = 0; i < rewards.ChoiceItemCount; i++)
+            var choiceItemCount = packet.ReadUInt32();
+            rewards.ChoiceItemCount = Math.Min(choiceItemCount, (uint)rewards.ChoiceItems.Length);
+            for (var i = 0; i < choiceItemCount && packet.CanRead(); i++)
             {
-                rewards.ChoiceItems[i].Item.ItemID = packet.ReadUInt32();
-                rewards.ChoiceItems[i].Quantity = packet.ReadUInt32();
+                uint itemId = packet.ReadUInt32();
+                uint qty = packet.ReadUInt32();
                 packet.ReadUInt32(); // Choice Item Display Id
+                if (i < rewards.ChoiceItems.Length)
+                {
+                    rewards.ChoiceItems[i].Item.ItemID = itemId;
+                    rewards.ChoiceItems[i].Quantity = qty;
+                }
             }
 
             var rewardCount = packet.ReadUInt32();
-            for (var i = 0; i < rewardCount; i++)
+            rewards.ItemCount = Math.Min(rewardCount, (uint)rewards.ItemID.Length);
+            for (var i = 0; i < rewardCount && packet.CanRead(); i++)
             {
-                rewards.ItemID[i] = packet.ReadUInt32();
-                rewards.ItemQty[i] = packet.ReadUInt32();
+                uint itemId = packet.ReadUInt32();
+                uint qty = packet.ReadUInt32();
                 packet.ReadUInt32(); // Reward Item Display Id
+                if (i < rewards.ItemID.Length)
+                {
+                    rewards.ItemID[i] = itemId;
+                    rewards.ItemQty[i] = qty;
+                }
             }
 
             rewards.Money = packet.ReadUInt32();

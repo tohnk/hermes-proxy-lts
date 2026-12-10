@@ -1,9 +1,10 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using HermesProxy.Enums;
 using HermesProxy.World;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using HermesProxy.World.Server.Packets;
+using System;
 
 namespace HermesProxy.World.Server
 {
@@ -16,7 +17,8 @@ namespace HermesProxy.World.Server
             WorldPacket packet = new WorldPacket(Opcode.CMSG_BUY_ITEM);
             packet.WriteGuid(item.VendorGUID.To64());
             packet.WriteUInt32(item.Item.ItemID);
-            uint quantity = item.Quantity / GetSession().GameState.GetItemBuyCount(item.Item.ItemID);
+            uint buyCount = Math.Max(1u, GetSession().GameState.GetItemBuyCount(item.Item.ItemID));
+            uint quantity = item.Quantity / buyCount;
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V3_1_0_9767))
             {
                 packet.WriteUInt32(item.Slot);
@@ -156,6 +158,9 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_SOCKET_GEMS)]
         void HandleSocketGems(SocketGems gems)
         {
+            if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_SOCKET_GEMS);
             packet.WriteGuid(gems.ItemGuid.To64());
             for (int i = 0; i < ItemConst.MaxGemSockets; ++i)

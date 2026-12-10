@@ -1,10 +1,11 @@
-﻿using Framework.Logging;
+using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using HermesProxy.World.Server.Packets;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using static HermesProxy.World.Server.Packets.QueryGuildInfoResponse.GuildInfo;
 
 namespace HermesProxy.World.Client
@@ -41,9 +42,14 @@ namespace HermesProxy.World.Client
                 case GuildEventType.Promotion:
                 case GuildEventType.Demotion:
                 {
+                    if (strings.Length < 3)
+                        break;
                     WowGuid128 officer = GetSession().GameState.GetPlayerGuidByName(strings[0]);
                     WowGuid128 player = GetSession().GameState.GetPlayerGuidByName(strings[1]);
-                    uint rankId = GetSession().GetGuildRankIdByName(GetSession().GameState.GetPlayerGuildId(GetSession().GameState.CurrentPlayerGuid), strings[2]);
+                    uint guildId = GetSession().GameState.CurrentPlayerGuid != null
+                        ? GetSession().GameState.GetPlayerGuildId(GetSession().GameState.CurrentPlayerGuid)
+                        : 0;
+                    uint rankId = GetSession().GetGuildRankIdByName(guildId, strings[2]);
                     if (officer != null && player != null)
                     {
                         GuildSendRankChange promote = new GuildSendRankChange();
@@ -57,6 +63,8 @@ namespace HermesProxy.World.Client
                 }
                 case GuildEventType.MOTD:
                 {
+                    if (strings.Length < 1)
+                        break;
                     GuildEventMotd motd = new GuildEventMotd();
                     motd.MotdText = strings[0];
                     SendPacketToClient(motd);
@@ -64,6 +72,8 @@ namespace HermesProxy.World.Client
                 }
                 case GuildEventType.PlayerJoined:
                 {
+                    if (strings.Length < 1)
+                        break;
                     GuildEventPlayerJoined joined = new GuildEventPlayerJoined();
                     joined.Guid = guid;
                     joined.VirtualRealmAddress = GetSession().RealmId.GetAddress();
@@ -73,6 +83,8 @@ namespace HermesProxy.World.Client
                 }
                 case GuildEventType.PlayerLeft:
                 {
+                    if (strings.Length < 1)
+                        break;
                     GuildEventPlayerLeft left = new GuildEventPlayerLeft();
                     left.Removed = false;
                     left.LeaverGUID = guid;
@@ -83,12 +95,14 @@ namespace HermesProxy.World.Client
                 }
                 case GuildEventType.PlayerRemoved:
                 {
+                    if (strings.Length < 2)
+                        break;
                     GuildEventPlayerLeft removed = new GuildEventPlayerLeft();
                     removed.Removed = true;
                     removed.LeaverGUID = guid;
                     removed.LeaverVirtualRealmAddress = GetSession().RealmId.GetAddress();
                     removed.LeaverName = strings[0];
-                    removed.RemoverGUID = GetSession().GameState.GetPlayerGuidByName(strings[1]);
+                    removed.RemoverGUID = GetSession().GameState.GetPlayerGuidByName(strings[1]) ?? WowGuid128.Empty;
                     removed.RemoverVirtualRealmAddress = GetSession().RealmId.GetAddress();
                     removed.RemoverName = strings[1];
                     SendPacketToClient(removed);
@@ -100,6 +114,8 @@ namespace HermesProxy.World.Client
                 }
                 case GuildEventType.LeaderChanged:
                 {
+                    if (strings.Length < 2)
+                        break;
                     WowGuid128 oldLeader = GetSession().GameState.GetPlayerGuidByName(strings[0]);
                     WowGuid128 newLeader = GetSession().GameState.GetPlayerGuidByName(strings[1]);
                     if (oldLeader != null && newLeader != null)
@@ -138,6 +154,8 @@ namespace HermesProxy.World.Client
                 case GuildEventType.PlayerSignedOn:
                 case GuildEventType.PlayerSignedOff:
                 {
+                    if (strings.Length < 1)
+                        break;
                     GuildEventPresenceChange presence = new GuildEventPresenceChange();
                     presence.Guid = guid;
                     presence.VirtualRealmAddress = GetSession().RealmId.GetAddress();
@@ -158,17 +176,24 @@ namespace HermesProxy.World.Client
                 }
                 case GuildEventType.BankTabUpdated:
                 {
-                    GuildEventTabModified tab = new GuildEventTabModified();
-                    tab.Name = strings[0];
-                    tab.Icon = strings[1];
-                    SendPacketToClient(tab);
+                    if (strings.Length >= 3 && int.TryParse(strings[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int tabId))
+                    {
+                        GuildEventTabModified tab = new GuildEventTabModified();
+                        tab.Tab = tabId;
+                        tab.Name = strings[1];
+                        tab.Icon = strings[2];
+                        SendPacketToClient(tab);
+                    }
                     break;
                 }
                 case GuildEventType.BankMoneyUpdate:
                 {
-                    GuildEventBankMoneyChanged money = new GuildEventBankMoneyChanged();
-                    money.Money = (ulong)Int32.Parse(strings[0], System.Globalization.NumberStyles.HexNumber);
-                    SendPacketToClient(money);
+                    if (strings.Length >= 1 && ulong.TryParse(strings[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong bankMoney))
+                    {
+                        GuildEventBankMoneyChanged money = new GuildEventBankMoneyChanged();
+                        money.Money = bankMoney;
+                        SendPacketToClient(money);
+                    }
                     break;
                 }
                 case GuildEventType.BankMoneyWithdraw:
@@ -177,8 +202,12 @@ namespace HermesProxy.World.Client
                 }
                 case GuildEventType.BankTextChanged:
                 {
-                    GuildEventTabTextChanged tab = new GuildEventTabTextChanged();
-                    SendPacketToClient(tab);
+                    if (strings.Length >= 1 && int.TryParse(strings[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int tabId))
+                    {
+                        GuildEventTabTextChanged tab = new GuildEventTabTextChanged();
+                        tab.Tab = tabId;
+                        SendPacketToClient(tab);
+                    }
                     break;
                 }
             }
@@ -190,7 +219,7 @@ namespace HermesProxy.World.Client
             QueryGuildInfoResponse guild = new();
             uint guildId = packet.ReadUInt32();
             guild.GuildGUID = WowGuid128.Create(HighGuidType703.Guild, guildId);
-            guild.PlayerGuid = GetSession().GameState.CurrentPlayerGuid;
+            guild.PlayerGuid = GetSession().GameState.CurrentPlayerGuid ?? WowGuid128.Empty;
             guild.HasGuildInfo = true;
             guild.Info = new QueryGuildInfoResponse.GuildInfo();
             guild.Info.GuildGuid = guild.GuildGUID;
@@ -274,15 +303,24 @@ namespace HermesProxy.World.Client
                 guild.CreateDate = (uint)Time.UnixTime;
 
             var ranksCount = packet.ReadInt32();
+            if (ranksCount < 0 || ranksCount > 255)
+            {
+                Log.Print(LogType.Error, $"Invalid guild ranksCount: {ranksCount}");
+                return;
+            }
+
             if (ranksCount > 0)
             {
+                uint playerGuildId = GetSession().GameState.CurrentPlayerGuid != null
+                    ? GetSession().GameState.GetPlayerGuildId(GetSession().GameState.CurrentPlayerGuid)
+                    : 0;
                 GuildRanks ranks = new GuildRanks();
-                for (byte i = 0; i < ranksCount; i++)
+                for (int i = 0; i < ranksCount; i++)
                 {
                     GuildRankData rank = new GuildRankData();
-                    rank.RankID = i;
-                    rank.RankOrder = i;
-                    rank.RankName = GetSession().GetGuildRankNameById(GetSession().GameState.GetPlayerGuildId(GetSession().GameState.CurrentPlayerGuid), i);
+                    rank.RankID = (byte)i;
+                    rank.RankOrder = (byte)i;
+                    rank.RankName = GetSession().GetGuildRankNameById(playerGuildId, (byte)i);
                     rank.Flags = packet.ReadUInt32();
 
                     if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))

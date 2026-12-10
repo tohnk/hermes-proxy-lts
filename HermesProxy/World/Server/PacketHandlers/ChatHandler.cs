@@ -1,4 +1,4 @@
-﻿using Framework.Logging;
+using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Server.Packets;
@@ -81,66 +81,86 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_CHAT_MESSAGE_AFK)]
         void HandleChatMessageAFK(ChatMessageAFK afk)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             var toBeSentTextParts = ConvertTextMessageIntoMaxLengthParts(afk.Text);
             if (toBeSentTextParts.Count < 1)
                 return;
 
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
-                GetSession().WorldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Afk, 0, toBeSentTextParts[0], "", "");
+                worldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Afk, 0, toBeSentTextParts[0], "", "");
             else
-                GetSession().WorldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Afk, 0, toBeSentTextParts[0], "", "");
+                worldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Afk, 0, toBeSentTextParts[0], "", "");
         }
 
         [PacketHandler(Opcode.CMSG_CHAT_MESSAGE_DND)]
         void HandleChatMessageDND(ChatMessageDND dnd)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             var toBeSentTextParts = ConvertTextMessageIntoMaxLengthParts(dnd.Text);
             if (toBeSentTextParts.Count < 1)
                 return;
 
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
-                GetSession().WorldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Dnd, 0, toBeSentTextParts[0], "", "");
+                worldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Dnd, 0, toBeSentTextParts[0], "", "");
             else
-                GetSession().WorldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Dnd, 0, toBeSentTextParts[0], "", "");
+                worldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Dnd, 0, toBeSentTextParts[0], "", "");
         }
 
         [PacketHandler(Opcode.CMSG_CHAT_MESSAGE_CHANNEL)]
         void HandleChatMessageChannel(ChatMessageChannel channel)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             var toBeSentTextParts = ConvertTextMessageIntoMaxLengthParts(channel.Text);
             foreach (string text in toBeSentTextParts)
             {
                 if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
-                    GetSession().WorldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Channel, channel.Language, text, channel.Target, "");
+                    worldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Channel, channel.Language, text, channel.Target, "");
                 else
-                    GetSession().WorldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Channel, channel.Language, text, channel.Target, "");
+                    worldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Channel, channel.Language, text, channel.Target, "");
             }
         }
 
         [PacketHandler(Opcode.CMSG_CHAT_MESSAGE_WHISPER)]
         void HandleChatMessageWhisper(ChatMessageWhisper whisper)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             var toBeSentTextParts = ConvertTextMessageIntoMaxLengthParts(whisper.Text);
             foreach (string text in toBeSentTextParts)
             {
                 if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
-                    GetSession().WorldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Whisper, whisper.Language, text, "", whisper.Target);
+                    worldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Whisper, whisper.Language, text, "", whisper.Target);
                 else
-                    GetSession().WorldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Whisper, whisper.Language, text, "", whisper.Target);
+                    worldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Whisper, whisper.Language, text, "", whisper.Target);
             }
         }
 
         [PacketHandler(Opcode.CMSG_CHAT_MESSAGE_EMOTE)]
         void HandleChatMessageEmote(ChatMessageEmote emote)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             var toBeSentTextParts = ConvertTextMessageIntoMaxLengthParts(emote.Text);
             if (toBeSentTextParts.Count < 1)
                 return;
 
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
-                GetSession().WorldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Emote, 0, toBeSentTextParts[0], "", "");
+                worldClient.SendMessageChatWotLK(ChatMessageTypeWotLK.Emote, 0, toBeSentTextParts[0], "", "");
             else
-                GetSession().WorldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Emote, 0, toBeSentTextParts[0], "", "");
+                worldClient.SendMessageChatVanilla(ChatMessageTypeVanilla.Emote, 0, toBeSentTextParts[0], "", "");
         }
 
         [PacketHandler(Opcode.CMSG_CHAT_MESSAGE_GUILD)]
@@ -153,6 +173,10 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_CHAT_MESSAGE_INSTANCE_CHAT)]
         void HandleChatMessage(ChatMessage packet)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             ChatMessageTypeModern type;
 
             switch (packet.GetUniversalOpcode())
@@ -189,18 +213,27 @@ namespace HermesProxy.World.Server
                     return;
             }
 
+            bool isInBg = GetSession().GameState.IsInBattleground();
             var toBeSentTextParts = ConvertTextMessageIntoMaxLengthParts(packet.Text);
             foreach (string text in toBeSentTextParts)
             {
                 if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
                 {
-                    ChatMessageTypeWotLK chatMsg = (ChatMessageTypeWotLK)Enum.Parse(typeof(ChatMessageTypeWotLK), type.ToString());
-                    GetSession().WorldClient.SendMessageChatWotLK(chatMsg, packet.Language, text, "", "");
+                    if (!ChatMessageTypeHelper.TryConvertModernToWotLK(type, isInBg, out ChatMessageTypeWotLK chatMsg))
+                    {
+                        Log.Print(LogType.Warn, $"HandleChatMessage: Unsupported modern chat type {type}");
+                        return;
+                    }
+                    worldClient.SendMessageChatWotLK(chatMsg, packet.Language, text, "", "");
                 }
                 else
                 {
-                    ChatMessageTypeVanilla chatMsg = (ChatMessageTypeVanilla)Enum.Parse(typeof(ChatMessageTypeVanilla), type.ToString());
-                    GetSession().WorldClient.SendMessageChatVanilla(chatMsg, packet.Language, text, "", "");
+                    if (!ChatMessageTypeHelper.TryConvertModernToVanilla(type, isInBg, out ChatMessageTypeVanilla chatMsg))
+                    {
+                        Log.Print(LogType.Warn, $"HandleChatMessage: Unsupported modern chat type {type}");
+                        return;
+                    }
+                    worldClient.SendMessageChatVanilla(chatMsg, packet.Language, text, "", "");
                 }
             }
         }
@@ -208,38 +241,64 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_CHAT_ADDON_MESSAGE)]
         void HandleAddonMessage(ChatAddonMessage packet)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             uint language = (uint)Language.Addon;
             string text = packet.Params.Prefix + '\t' + packet.Params.Text;
+            bool isInBg = GetSession().GameState.IsInBattleground();
 
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
             {
-                ChatMessageTypeWotLK chatMsg = (ChatMessageTypeWotLK)Enum.Parse(typeof(ChatMessageTypeWotLK), packet.Params.Type.ToString());
-                GetSession().WorldClient.SendMessageChatWotLK(chatMsg, language, text, "", "");
+                if (!ChatMessageTypeHelper.TryConvertModernToWotLK(packet.Params.Type, isInBg, out ChatMessageTypeWotLK chatMsg))
+                {
+                    Log.Print(LogType.Warn, $"HandleAddonMessage: Unsupported modern chat type {packet.Params.Type}");
+                    return;
+                }
+                worldClient.SendMessageChatWotLK(chatMsg, language, text, "", "");
             }
             else
             {
-                ChatMessageTypeVanilla chatMsg = (ChatMessageTypeVanilla)Enum.Parse(typeof(ChatMessageTypeVanilla), packet.Params.Type.ToString());
-                GetSession().WorldClient.SendMessageChatVanilla(chatMsg, language, text, "", "");
+                if (!ChatMessageTypeHelper.TryConvertModernToVanilla(packet.Params.Type, isInBg, out ChatMessageTypeVanilla chatMsg))
+                {
+                    Log.Print(LogType.Warn, $"HandleAddonMessage: Unsupported modern chat type {packet.Params.Type}");
+                    return;
+                }
+                worldClient.SendMessageChatVanilla(chatMsg, language, text, "", "");
             }
         }
 
         [PacketHandler(Opcode.CMSG_CHAT_ADDON_MESSAGE_TARGETED)]
         void HandleAddonMessageTargeted(ChatAddonMessageTargeted packet)
         {
+            var worldClient = GetSession().WorldClient;
+            if (worldClient == null)
+                return;
+
             uint language = (uint)Language.Addon;
             string text = packet.Params.Prefix + '\t' + packet.Params.Text;
             string channelName = packet.ChannelGuid.IsEmpty() ? "" :
                 GetSession().GameState.GetChannelName((int)packet.ChannelGuid.GetCounter());
+            bool isInBg = GetSession().GameState.IsInBattleground();
 
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
             {
-                ChatMessageTypeWotLK chatMsg = (ChatMessageTypeWotLK)Enum.Parse(typeof(ChatMessageTypeWotLK), packet.Params.Type.ToString());
-                GetSession().WorldClient.SendMessageChatWotLK(chatMsg, language, text, channelName, packet.Target);
+                if (!ChatMessageTypeHelper.TryConvertModernToWotLK(packet.Params.Type, isInBg, out ChatMessageTypeWotLK chatMsg))
+                {
+                    Log.Print(LogType.Warn, $"HandleAddonMessageTargeted: Unsupported modern chat type {packet.Params.Type}");
+                    return;
+                }
+                worldClient.SendMessageChatWotLK(chatMsg, language, text, channelName, packet.Target);
             }
             else
             {
-                ChatMessageTypeVanilla chatMsg = (ChatMessageTypeVanilla)Enum.Parse(typeof(ChatMessageTypeVanilla), packet.Params.Type.ToString());
-                GetSession().WorldClient.SendMessageChatVanilla(chatMsg, language, text, channelName, packet.Target);
+                if (!ChatMessageTypeHelper.TryConvertModernToVanilla(packet.Params.Type, isInBg, out ChatMessageTypeVanilla chatMsg))
+                {
+                    Log.Print(LogType.Warn, $"HandleAddonMessageTargeted: Unsupported modern chat type {packet.Params.Type}");
+                    return;
+                }
+                worldClient.SendMessageChatVanilla(chatMsg, language, text, channelName, packet.Target);
             }
         }
 
@@ -253,11 +312,18 @@ namespace HermesProxy.World.Server
             SendPacketToServer(packet);
         }
 
+        private const int MaxRegisteredAddonPrefixes = 1024;
+
         [PacketHandler(Opcode.CMSG_CHAT_REGISTER_ADDON_PREFIXES)]
         void HandleChatRegisterAddonPrefixes(ChatRegisterAddonPrefixes addons)
         {
+            var registered = GetSession().GameState.AddonPrefixes;
             foreach (var prefix in addons.Prefixes)
-                GetSession().GameState.AddonPrefixes.Add(prefix);
+            {
+                if (registered.Count >= MaxRegisteredAddonPrefixes && !registered.ContainsKey(prefix))
+                    break;
+                registered[prefix] = 0;
+            }
         }
 
         [PacketHandler(Opcode.CMSG_CHAT_UNREGISTER_ALL_ADDON_PREFIXES)]

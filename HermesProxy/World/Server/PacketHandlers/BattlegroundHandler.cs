@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -32,7 +32,7 @@ namespace HermesProxy.World.Server
             WorldPacket packet = new WorldPacket(Opcode.CMSG_BATTLEFIELD_PORT);
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
             {
-                packet.WriteUInt8(2);
+                packet.WriteUInt8(GetSession().GameState.GetBattleFieldQueueArenaSize(port.Ticket.Id));
                 packet.WriteUInt8(0);
                 packet.WriteUInt32(GetSession().GameState.GetBattleFieldQueueType(port.Ticket.Id));
                 packet.WriteUInt16(0x1F90);
@@ -66,13 +66,21 @@ namespace HermesProxy.World.Server
             WorldPacket packet = new WorldPacket(Opcode.CMSG_BATTLEFIELD_LEAVE);
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
             {
-                packet.WriteUInt8(2);
+                uint activeSlot = GetSession().GameState.ActiveBattleFieldQueueSlot;
+                if (activeSlot == 0)
+                    activeSlot = 1;
+                packet.WriteUInt8(GetSession().GameState.GetBattleFieldQueueArenaSize(activeSlot));
                 packet.WriteUInt8(0);
-                packet.WriteUInt32(GetSession().GameState.GetBattleFieldQueueType(1));
+                packet.WriteUInt32(GetSession().GameState.GetBattleFieldQueueType(activeSlot));
                 packet.WriteUInt16(0x1F90);
             }
             else
-                packet.WriteUInt32((uint)GetSession().GameState.CurrentMapId);
+            {
+                uint? mapId = GetSession().GameState.CurrentMapId;
+                if (!mapId.HasValue)
+                    return;
+                packet.WriteUInt32(mapId.Value);
+            }
             SendPacketToServer(packet);
         }
     }

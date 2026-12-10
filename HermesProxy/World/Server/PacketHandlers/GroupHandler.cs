@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -69,7 +69,11 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_SET_EVERYONE_IS_ASSISTANT)]
         void HandleSetAssistantLeader(SetEveryoneIsAssistant assist)
         {
-            var groupMembers = GetSession().GameState.GetCurrentGroup().PlayerList;
+            var currentGroup = GetSession().GameState.GetCurrentGroup();
+            if (currentGroup == null)
+                return;
+
+            var groupMembers = currentGroup.PlayerList;
             foreach (var member in groupMembers)
             {
                 if (member.GUID == GetSession().GameState.CurrentPlayerGuid)
@@ -111,8 +115,12 @@ namespace HermesProxy.World.Server
             packet.WriteBool(raid.IsReady);
             SendPacketToServer(packet);
 
+            var playerGuid = GetSession().GameState.CurrentPlayerGuid;
+            if (playerGuid == null)
+                return;
+
             ReadyCheckResponse ready = new ReadyCheckResponse();
-            ready.Player = GetSession().GameState.CurrentPlayerGuid;
+            ready.Player = playerGuid;
             ready.IsReady = raid.IsReady;
             ready.PartyGUID = WowGuid128.Create(HighGuidType703.Party, 1000);
             SendPacket(ready);

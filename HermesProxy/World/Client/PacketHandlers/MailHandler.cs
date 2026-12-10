@@ -1,4 +1,4 @@
-﻿using HermesProxy.Enums;
+using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using HermesProxy.World.Server.Packets;
@@ -29,7 +29,7 @@ namespace HermesProxy.World.Client
                 if (result.NextMailTime == 0)
                 {
                     MailNextTimeEntry mail = new MailNextTimeEntry();
-                    mail.SenderGuid = GetSession().GameState.CurrentPlayerGuid;
+                    mail.SenderGuid = GetSession().GameState.CurrentPlayerGuid ?? WowGuid128.Empty;
                     mail.AltSenderID = 0;
                     mail.AltSenderType = 0;
                     mail.StationeryID = 41;
@@ -57,6 +57,10 @@ namespace HermesProxy.World.Client
         [PacketHandler(Opcode.SMSG_MAIL_LIST_RESULT)]
         void HandleMailListResult(WorldPacket packet)
         {
+            var gameState = GetSession().GameState;
+            gameState.RequestedItemTextIds.Clear();
+            gameState.PendingMailListPacket = null;
+
             MailListResult result = new MailListResult();
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V3_2_0_10192))
                 result.TotalNumRecords = packet.ReadInt32();
@@ -78,7 +82,7 @@ namespace HermesProxy.World.Client
                 switch (mail.SenderType) // Read GUID if MailType.Normal, int32 (entry) if not
                 {
                     case MailType.Normal:
-                        mail.SenderCharacter = packet.ReadGuid().To128(GetSession().GameState);
+                        mail.SenderCharacter = packet.ReadGuid().To128(gameState);
                         break;
                     case MailType.Item:
                         if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
@@ -97,14 +101,16 @@ namespace HermesProxy.World.Client
                 if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V3_3_0_10958))
                 {
                     mail.ItemTextId = packet.ReadUInt32();
-                    if (mail.ItemTextId != 0 && !GetSession().GameState.ItemTexts.ContainsKey(mail.ItemTextId))
+                    if (mail.ItemTextId != 0 && !gameState.ItemTexts.ContainsKey(mail.ItemTextId))
                     {
-                        GetSession().GameState.RequestedItemTextIds.Add(mail.ItemTextId);
-                        WorldPacket query = new WorldPacket(Opcode.CMSG_ITEM_TEXT_QUERY);
-                        query.WriteUInt32(mail.ItemTextId);
-                        query.WriteInt32(mail.MailID);
-                        query.WriteUInt32(0); // unk
-                        SendPacket(query);
+                        if (gameState.RequestedItemTextIds.Add(mail.ItemTextId))
+                        {
+                            WorldPacket query = new WorldPacket(Opcode.CMSG_ITEM_TEXT_QUERY);
+                            query.WriteUInt32(mail.ItemTextId);
+                            query.WriteInt32(mail.MailID);
+                            query.WriteUInt32(0); // unk
+                            SendPacket(query);
+                        }
                     }
                 }
 
@@ -148,17 +154,17 @@ namespace HermesProxy.World.Client
                 result.Mails.Add(mail);
             }
 
-            if (GetSession().GameState.RequestedItemTextIds.Count == 0)
+            if (gameState.RequestedItemTextIds.Count == 0)
             {
                 foreach (var mail in result.Mails)
                 {
                     if (mail.ItemTextId != 0)
-                        mail.Body = GetSession().GameState.ItemTexts[mail.ItemTextId];
+                        mail.Body = gameState.ItemTexts.TryGetValue(mail.ItemTextId, out string body) ? body : "";
                 }
                 SendPacketToClient(result);
             }
             else
-                GetSession().GameState.PendingMailListPacket = result;
+                gameState.PendingMailListPacket = result;
         }
 
         [PacketHandler(Opcode.SMSG_QUERY_ITEM_TEXT_RESPONSE)]
@@ -167,22 +173,19 @@ namespace HermesProxy.World.Client
             uint itemTextId = packet.ReadUInt32();
             string text = packet.ReadCString();
 
-            if (GetSession().GameState.ItemTexts.ContainsKey(itemTextId))
-                GetSession().GameState.ItemTexts[itemTextId] = text;
-            else
-                GetSession().GameState.ItemTexts.Add(itemTextId, text);
+            var gameState = GetSession().GameState;
+            gameState.ItemTexts[itemTextId] = text;
+            gameState.RequestedItemTextIds.Remove(itemTextId);
 
-            if (GetSession().GameState.RequestedItemTextIds.Contains(itemTextId))
-                GetSession().GameState.RequestedItemTextIds.Remove(itemTextId);
-
-            if (GetSession().GameState.PendingMailListPacket != null &&
-                GetSession().GameState.RequestedItemTextIds.Count == 0)
+            if (gameState.PendingMailListPacket != null &&
+                gameState.RequestedItemTextIds.Count == 0)
             {
-                MailListResult result = GetSession().GameState.PendingMailListPacket;
+                MailListResult result = gameState.PendingMailListPacket;
+                gameState.PendingMailListPacket = null;
                 foreach (var mail in result.Mails)
                 {
                     if (mail.ItemTextId != 0)
-                        mail.Body = GetSession().GameState.ItemTexts[mail.ItemTextId];
+                        mail.Body = gameState.ItemTexts.TryGetValue(mail.ItemTextId, out string body) ? body : "";
                 }
                 SendPacketToClient(result);
             }
