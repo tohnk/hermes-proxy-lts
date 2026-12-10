@@ -1,10 +1,12 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Net;
 using System.Net.Sockets;
 using HermesProxy.Enums;
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Threading;
 using Framework.Constants;
 using Framework.Cryptography;
 using Framework;
@@ -15,29 +17,33 @@ using System.Reflection;
 using System.Threading.Tasks;
 using Framework.Networking;
 using HermesProxy.World.Server;
+using HashAlgorithm = Framework.Cryptography.HashAlgorithm;
 
 namespace HermesProxy.World.Client
 {
     public partial class WorldClient
     {
         private static readonly TimeSpan WorldAuthTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan InstanceSocketWaitTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan RealmSocketWaitTimeout = TimeSpan.FromSeconds(5);
+        private static readonly Dictionary<Opcode, Action<WorldClient, WorldPacket>> _staticPacketHandlers = BuildStaticPacketHandlers();
+
         private readonly TaskCompletionSource<bool> _authentication = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Socket _clientSocket;
         uint _queuePosition;
         string _username;
         Realm _realm;
         LegacyWorldCrypt _worldCrypt;
-        Dictionary<Opcode, Action<WorldPacket>> _packetHandlers;
         GlobalSessionData _globalSession;
-        System.Threading.Mutex _sendMutex = new System.Threading.Mutex();
+        readonly object _sendLock = new();
+        readonly object _delayedLock = new();
 
         // packet order is not always the same as new client, sometimes we need to delay packet until another one
-        Dictionary<Opcode, List<WorldPacket>> _delayedPacketsToServer;
-        Dictionary<Opcode, List<ServerPacket>> _delayedPacketsToClient;
+        Dictionary<Opcode, List<WorldPacket>> _delayedPacketsToServer = new();
+        Dictionary<Opcode, List<ServerPacket>> _delayedPacketsToClient = new();
 
         public WorldClient()
         {
-            InitializePacketHandlers();
         }
 
         public GlobalSessionData GetSession()
@@ -49,12 +55,18 @@ namespace HermesProxy.World.Client
 
         public bool ConnectToWorldServer(Realm realm, GlobalSessionData globalSession)
         {
-            _worldCrypt = null;
+            if (realm == null || globalSession == null)
+                return false;
+
+            Volatile.Write(ref _worldCrypt, null);
             _realm = realm;
             _globalSession = globalSession;
             _username = globalSession.Username;
-            _delayedPacketsToServer = new Dictionary<Opcode, List<WorldPacket>>();
-            _delayedPacketsToClient = new Dictionary<Opcode, List<ServerPacket>>();
+            lock (_delayedLock)
+            {
+                _delayedPacketsToServer = new Dictionary<Opcode, List<WorldPacket>>();
+                _delayedPacketsToClient = new Dictionary<Opcode, List<ServerPacket>>();
+            }
 
             Log.Print(LogType.Network, "Connecting to world server...");
             try
@@ -62,7 +74,6 @@ namespace HermesProxy.World.Client
                 var ip = NetworkUtils.ResolveOrDirectIPv4(realm.ExternalAddress);
                 Log.Print(LogType.Network, $"World Server address {realm.ExternalAddress}:{realm.Port} resolved as {ip}:{realm.Port}");
                 _clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                // Connect to the specified host.
                 var endPoint = new IPEndPoint(ip, realm.Port);
                 _clientSocket.BeginConnect(endPoint, ConnectCallback, null);
             }
@@ -78,7 +89,7 @@ namespace HermesProxy.World.Client
 
             bool authenticated = _authentication.Task.Result;
             if (!authenticated)
-                _clientSocket?.Dispose();
+                Disconnect();
 
             return authenticated;
         }
@@ -90,43 +101,68 @@ namespace HermesProxy.World.Client
 
         private void OnWorldConnectionClosed()
         {
-            if (!_authentication.TrySetResult(false) && IsAuthenticated() && GetSession().WorldClient == this)
-                GetSession().OnDisconnect();
+            var session = GetSession();
+            if (!_authentication.TrySetResult(false) && IsAuthenticated() && session != null && session.WorldClient == this)
+                session.OnDisconnect();
         }
 
         private void InitializeEncryption(byte[] sessionKey)
         {
+            LegacyWorldCrypt crypt = null;
             switch (Settings.ServerBuild)
             {
                 case ClientVersionBuild.V1_12_1_5875:
                 case ClientVersionBuild.V1_12_2_6005:
                 case ClientVersionBuild.V1_12_3_6141:
-                    _worldCrypt = new VanillaWorldCrypt();
+                    crypt = new VanillaWorldCrypt();
                     break;
                 case ClientVersionBuild.V2_4_3_8606:
-                    _worldCrypt = new TbcWorldCrypt();
+                    crypt = new TbcWorldCrypt();
                     break;
             }
 
-            if (_worldCrypt != null)
-                _worldCrypt.Initialize(sessionKey);
+            if (crypt != null)
+            {
+                crypt.Initialize(sessionKey);
+                // Publish only after Initialize() finishes so ReceiveLoop never observes an uninitialized cipher.
+                Volatile.Write(ref _worldCrypt, crypt);
+            }
         }
 
         public void Disconnect()
         {
-            if (!IsConnected())
-                return;
+            var sock = Interlocked.Exchange(ref _clientSocket, null);
+            if (sock != null)
+            {
+                try
+                {
+                    if (sock.Connected)
+                        sock.Shutdown(SocketShutdown.Both);
+                }
+                catch { }
+                try
+                {
+                    sock.Close();
+                }
+                catch { }
+                try
+                {
+                    sock.Dispose();
+                }
+                catch { }
+            }
 
-            _clientSocket.Shutdown(SocketShutdown.Both);
-            _clientSocket.Disconnect(false);
+            _authentication.TrySetResult(false);
 
-            if (GetSession().WorldClient == this)
-                GetSession().WorldClient = null;
+            var session = GetSession();
+            if (session != null && session.WorldClient == this)
+                session.WorldClient = null;
         }
 
         public bool IsConnected()
         {
-            return _clientSocket != null && _clientSocket.Connected;
+            var sock = Volatile.Read(ref _clientSocket);
+            return sock != null && sock.Connected;
         }
 
         public uint GetQueuePosition()
@@ -138,9 +174,15 @@ namespace HermesProxy.World.Client
         {
             try
             {
-                _clientSocket.EndConnect(AR);
+                var sock = Volatile.Read(ref _clientSocket);
+                if (sock == null)
+                {
+                    _authentication.TrySetResult(false);
+                    return;
+                }
+                sock.EndConnect(AR);
                 Log.Print(LogType.Network, "Connection established!");
-                _clientSocket.ReceiveBufferSize = 65535;
+                sock.ReceiveBufferSize = 65535;
 
                 Task.Run(ReceiveLoop);
             }
@@ -156,8 +198,12 @@ namespace HermesProxy.World.Client
             int alreadyReceived = 0;
             while (alreadyReceived < bufferToFill.Count)
             {
+                var sock = Volatile.Read(ref _clientSocket);
+                if (sock == null)
+                    return false;
+
                 var tmpArrayBuffer = new ArraySegment<byte>(bufferToFill.Array!, alreadyReceived + bufferToFill.Offset, bufferToFill.Count - alreadyReceived);
-                int receive = await _clientSocket.ReceiveAsync(tmpArrayBuffer, SocketFlags.None);
+                int receive = await sock.ReceiveAsync(tmpArrayBuffer, SocketFlags.None);
                 if (receive == 0)
                     return false;
                 alreadyReceived += receive;
@@ -180,8 +226,9 @@ namespace HermesProxy.World.Client
                         return;
                     }
 
-                    if (_worldCrypt != null)
-                        _worldCrypt.Decrypt(headerBuffer, LegacyServerPacketHeader.StructSize);
+                    var crypt = Volatile.Read(ref _worldCrypt);
+                    if (crypt != null)
+                        crypt.Decrypt(headerBuffer, LegacyServerPacketHeader.StructSize);
 
                     LegacyServerPacketHeader header = new LegacyServerPacketHeader();
                     header.Read(headerBuffer);
@@ -189,26 +236,33 @@ namespace HermesProxy.World.Client
 
                     if (packetSize != 0)
                     {
+                        if (packetSize < 2)
+                        {
+                            Log.PrintNet(LogType.Error, LogNetDir.S2P, $"Invalid legacy packet size {packetSize} (< 2), closing connection.");
+                            OnWorldConnectionClosed();
+                            return;
+                        }
+
                         byte[] buffer = new byte[packetSize];
 
                         // copy the opcode into the new buffer
                         buffer[0] = headerBuffer[2];
                         buffer[1] = headerBuffer[3];
 
-                        if (!await ReceiveBufferFully(new ArraySegment<byte>(buffer, 2, buffer.Length - 2)))
+                        if (buffer.Length > 2 && !await ReceiveBufferFully(new ArraySegment<byte>(buffer, 2, buffer.Length - 2)))
                         {
                             Log.PrintNet(LogType.Error, LogNetDir.S2P, "Socket Closed By GameWorldServer (payload)");
                             OnWorldConnectionClosed();
                             return;
                         }
 
-                        WorldPacket packet = new WorldPacket(buffer);
+                        using WorldPacket packet = new WorldPacket(buffer);
                         packet.SetReceiveTime(Environment.TickCount);
                         HandlePacket(packet);
                     }
                 }
             }
-            catch(Exception e)
+            catch (Exception e)
             {
                 Log.PrintNet(LogType.Error, LogNetDir.S2P, $"Packet Read Error: {e.Message}{Environment.NewLine}{e.StackTrace}");
                 OnWorldConnectionClosed();
@@ -218,34 +272,58 @@ namespace HermesProxy.World.Client
         // C P>S: Sends data to world server
         private void SendPacket(WorldPacket packet)
         {
-            _sendMutex.WaitOne();
-            try
+            if (packet == null)
+                return;
+
+            lock (_sendLock)
             {
-                ByteBuffer buffer = new ByteBuffer();
-                LegacyClientPacketHeader header = new LegacyClientPacketHeader();
+                var sock = Volatile.Read(ref _clientSocket);
+                if (sock == null || !sock.Connected)
+                    return;
 
-                header.Size = (ushort)(packet.GetSize() + sizeof(uint)); // size includes the opcode
-                header.Opcode = packet.GetOpcode();
-                header.Write(buffer);
+                try
+                {
+                    uint payloadSize = packet.GetSize();
+                    if (payloadSize > ushort.MaxValue - sizeof(uint))
+                    {
+                        Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Dropping oversized legacy packet {packet.GetUniversalOpcode(false)} ({payloadSize} bytes exceeds 16-bit header limit).");
+                        return;
+                    }
 
-                Log.PrintNet(LogType.Debug, LogNetDir.P2S, $"Sending opcode {LegacyVersion.GetUniversalOpcode(header.Opcode)} ({header.Opcode}) with size {header.Size}.");
+                    using ByteBuffer buffer = new ByteBuffer();
+                    LegacyClientPacketHeader header = new LegacyClientPacketHeader();
 
-                byte[] headerArray = buffer.GetData();
-                if (_worldCrypt != null)
-                    _worldCrypt.Encrypt(headerArray, LegacyClientPacketHeader.StructSize);
-                buffer.Clear();
-                buffer.WriteBytes(headerArray);
+                    header.Size = (ushort)(payloadSize + sizeof(uint)); // size includes the opcode
+                    header.Opcode = packet.GetOpcode();
+                    header.Write(buffer);
 
-                buffer.WriteBytes(packet.GetData(), packet.GetSize());
+                    Log.PrintNet(LogType.Debug, LogNetDir.P2S, $"Sending opcode {LegacyVersion.GetUniversalOpcode(header.Opcode)} ({header.Opcode}) with size {header.Size}.");
 
-                _clientSocket.Send(buffer.GetData(), SocketFlags.None);
+                    byte[] headerArray = buffer.GetData();
+                    var crypt = Volatile.Read(ref _worldCrypt);
+                    if (crypt != null)
+                        crypt.Encrypt(headerArray, LegacyClientPacketHeader.StructSize);
+                    buffer.Clear();
+                    buffer.WriteBytes(headerArray);
+
+                    buffer.WriteBytes(packet.GetData(), payloadSize);
+
+                    byte[] wireBytes = buffer.GetData();
+                    int totalSent = 0;
+                    while (totalSent < wireBytes.Length)
+                    {
+                        int sent = sock.Send(wireBytes, totalSent, wireBytes.Length - totalSent, SocketFlags.None);
+                        if (sent <= 0)
+                            throw new SocketException((int)SocketError.ConnectionReset);
+                        totalSent += sent;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Packet Write Error: {ex.Message}");
+                    _authentication.TrySetResult(false);
+                }
             }
-            catch (Exception ex)
-            {
-                Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Packet Write Error: {ex.Message}");
-                _authentication.TrySetResult(false);
-            }
-            _sendMutex.ReleaseMutex();
         }
 
         public void SendPacketToClient(ServerPacket packet, Opcode delayUntilOpcode = Opcode.MSG_NULL_ACTION)
@@ -253,13 +331,14 @@ namespace HermesProxy.World.Client
             Opcode opcode = packet.GetUniversalOpcode();
             if (delayUntilOpcode != Opcode.MSG_NULL_ACTION)
             {
-                if (_delayedPacketsToClient.ContainsKey(delayUntilOpcode))
-                    _delayedPacketsToClient[delayUntilOpcode].Add(packet);
-                else
+                lock (_delayedLock)
                 {
-                    List<ServerPacket> packets = new List<ServerPacket>();
-                    packets.Add(packet);
-                    _delayedPacketsToClient.Add(delayUntilOpcode, packets);
+                    if (!_delayedPacketsToClient.TryGetValue(delayUntilOpcode, out var list))
+                    {
+                        list = new List<ServerPacket>();
+                        _delayedPacketsToClient[delayUntilOpcode] = list;
+                    }
+                    list.Add(packet);
                 }
                 return;
             }
@@ -270,20 +349,38 @@ namespace HermesProxy.World.Client
 
         private void SendPacketToClientDirect(ServerPacket packet)
         {
-            var pendingPackets = GetSession().GameState.PendingUninstancedPackets;
+            var session = GetSession();
+            if (session == null)
+                return;
+
+            var pendingPackets = session.GameState.PendingUninstancedPackets;
             if (packet.GetConnection() == ConnectionType.Realm)
             {
-                GetSession().RealmSocket.SendPacket(packet);
+                var realmSocket = session.RealmSocket;
+                if (realmSocket == null)
+                {
+                    long deadline = Environment.TickCount64 + (long)RealmSocketWaitTimeout.TotalMilliseconds;
+                    while ((realmSocket = session.RealmSocket) == null && IsConnected() && Environment.TickCount64 < deadline)
+                        Thread.Sleep(25);
+                }
+
+                if (realmSocket == null)
+                {
+                    Log.PrintNet(LogType.Warn, LogNetDir.P2C, $"Dropping realm packet {packet.GetUniversalOpcode()} because RealmSocket is not bound.");
+                    return;
+                }
+
+                realmSocket.SendPacket(packet);
             }
             else
             {
-                if (GetSession().InstanceSocket == null &&
-                   !GetSession().GameState.IsConnectedToInstance)
+                if (session.InstanceSocket == null &&
+                   !session.GameState.IsConnectedToInstance)
                 {
                     lock (pendingPackets)
                     {
-                        if (GetSession().InstanceSocket == null &&
-                            !GetSession().GameState.IsConnectedToInstance)
+                        if (session.InstanceSocket == null &&
+                            !session.GameState.IsConnectedToInstance)
                         {
                             pendingPackets.Enqueue(packet);
                             Log.PrintNet(LogType.Warn, LogNetDir.P2C, $"Can't send opcode {packet.GetUniversalOpcode()} ({packet.GetOpcode()}) before entering world! Queue");
@@ -292,14 +389,21 @@ namespace HermesProxy.World.Client
                     }
                 }
 
-                // block these packets until connected to instance
-                while (GetSession().InstanceSocket == null)
+                // Wait boundedly for instance socket to finish connecting; abort cleanly if disconnected or timed out.
+                long deadline = Environment.TickCount64 + (long)InstanceSocketWaitTimeout.TotalMilliseconds;
+                WorldSocket socket;
+                while ((socket = session.InstanceSocket) == null)
                 {
+                    if (!IsConnected() || !session.GameState.IsConnectedToInstance || Environment.TickCount64 >= deadline)
+                    {
+                        Log.PrintNet(LogType.Warn, LogNetDir.P2C, $"Timed out or disconnected waiting for InstanceSocket to send {packet.GetUniversalOpcode()}.");
+                        return;
+                    }
+
                     Log.PrintNet(LogType.Network, LogNetDir.P2C, $"Waiting to send {packet.GetUniversalOpcode()} ({packet.GetOpcode()}).");
-                    System.Threading.Thread.Sleep(200);
+                    Thread.Sleep(100);
                 }
 
-                var socket = GetSession().InstanceSocket;
                 if (pendingPackets.Count > 0)
                 {
                     lock (pendingPackets)
@@ -320,13 +424,14 @@ namespace HermesProxy.World.Client
             Opcode opcode = packet.GetUniversalOpcode(false);
             if (delayUntilOpcode != Opcode.MSG_NULL_ACTION)
             {
-                if (_delayedPacketsToServer.ContainsKey(delayUntilOpcode))
-                    _delayedPacketsToServer[delayUntilOpcode].Add(packet);
-                else
+                lock (_delayedLock)
                 {
-                    List<WorldPacket> packets = new List<WorldPacket>();
-                    packets.Add(packet);
-                    _delayedPacketsToServer.Add(delayUntilOpcode, packets);
+                    if (!_delayedPacketsToServer.TryGetValue(delayUntilOpcode, out var list))
+                    {
+                        list = new List<WorldPacket>();
+                        _delayedPacketsToServer[delayUntilOpcode] = list;
+                    }
+                    list.Add(packet);
                 }
                 return;
             }
@@ -337,27 +442,39 @@ namespace HermesProxy.World.Client
 
         private void SendDelayedPacketsToServerOnOpcode(Opcode opcode)
         {
-            if (_delayedPacketsToServer.ContainsKey(opcode))
+            List<WorldPacket> toSend = null;
+            lock (_delayedLock)
             {
-                List<WorldPacket> packets = _delayedPacketsToServer[opcode];
-                for (int i = packets.Count - 1; i >= 0; i--)
+                if (_delayedPacketsToServer.TryGetValue(opcode, out var packets) && packets.Count > 0)
                 {
-                    SendPacket(packets[i]);
-                    packets.RemoveAt(i);
+                    toSend = new List<WorldPacket>(packets);
+                    packets.Clear();
                 }
+            }
+
+            if (toSend != null)
+            {
+                foreach (var pkt in toSend)
+                    SendPacket(pkt);
             }
         }
 
         private void SendDelayedPacketsToClientOnOpcode(Opcode opcode)
         {
-            if (_delayedPacketsToClient.ContainsKey(opcode))
+            List<ServerPacket> toSend = null;
+            lock (_delayedLock)
             {
-                List<ServerPacket> packets = _delayedPacketsToClient[opcode];
-                for (int i = packets.Count - 1; i >= 0; i--)
+                if (_delayedPacketsToClient.TryGetValue(opcode, out var packets) && packets.Count > 0)
                 {
-                    SendPacketToClientDirect(packets[i]);
-                    packets.RemoveAt(i);
+                    toSend = new List<ServerPacket>(packets);
+                    packets.Clear();
                 }
+            }
+
+            if (toSend != null)
+            {
+                foreach (var pkt in toSend)
+                    SendPacketToClientDirect(pkt);
             }
         }
 
@@ -377,9 +494,9 @@ namespace HermesProxy.World.Client
                 case Opcode.SMSG_ADDON_INFO:
                     break; // don't need to handle
                 default:
-                    if (_packetHandlers.ContainsKey(universalOpcode))
+                    if (_staticPacketHandlers.TryGetValue(universalOpcode, out var handler))
                     {
-                        _packetHandlers[universalOpcode](packet);
+                        handler(this, packet);
                     }
                     else
                     {
@@ -394,6 +511,12 @@ namespace HermesProxy.World.Client
 
         private void HandleAuthChallenge(WorldPacket packet)
         {
+            if (Volatile.Read(ref _worldCrypt) != null)
+            {
+                Log.PrintNet(LogType.Warn, LogNetDir.S2P, "Ignoring duplicate SMSG_AUTH_CHALLENGE after encryption initialized.");
+                return;
+            }
+
             if (Settings.ServerBuild >= ClientVersionBuild.V3_3_5a_12340)
             {
                 uint one = packet.ReadUInt32();
@@ -407,12 +530,11 @@ namespace HermesProxy.World.Client
                 BigInteger seed2 = packet.ReadBytes(16).ToBigInteger();
             }
 
-            var rand = System.Security.Cryptography.RandomNumberGenerator.Create();
             byte[] bytes = new byte[4];
-            rand.GetBytes(bytes);
-            BigInteger ourSeed = bytes.ToBigInteger();
+            RandomNumberGenerator.Fill(bytes);
+            uint ourSeed = BitConverter.ToUInt32(bytes, 0);
 
-            SendAuthResponse((uint)ourSeed, seed);
+            SendAuthResponse(ourSeed, seed);
         }
 
         public void SendAuthResponse(uint clientSeed, uint serverSeed)
@@ -421,17 +543,17 @@ namespace HermesProxy.World.Client
 
             byte[] authResponse = HashAlgorithm.SHA1.Hash
             (
-                Encoding.ASCII.GetBytes(_username.ToUpper()),
+                Encoding.ASCII.GetBytes(_username.ToUpperInvariant()),
                 BitConverter.GetBytes(zero),
                 BitConverter.GetBytes(clientSeed),
                 BitConverter.GetBytes(serverSeed),
                 GetSession().AuthClient.GetSessionKey()
             );
 
-            WorldPacket packet = new WorldPacket(Opcode.CMSG_AUTH_SESSION);
+            using WorldPacket packet = new WorldPacket(Opcode.CMSG_AUTH_SESSION);
             packet.WriteUInt32((uint)Settings.ServerBuild);
             packet.WriteUInt32(_realm.Id.Index);
-            packet.WriteBytes(_username.ToUpper().ToCString());
+            packet.WriteBytes(_username.ToUpperInvariant().ToCString());
 
             if (Settings.ServerBuild >= ClientVersionBuild.V3_0_2_9056)
                 packet.WriteUInt32(zero); // LoginServerType
@@ -478,7 +600,7 @@ namespace HermesProxy.World.Client
             if (result == AuthResult.AUTH_OK)
             {
                 Log.Print(LogType.Network, "Authentication succeeded!");
-                if (_queuePosition != 0 && GetSession().RealmSocket != null)
+                if (_queuePosition != 0 && GetSession()?.RealmSocket != null)
                 {
                     _queuePosition = 0;
                     GetSession().RealmSocket.SendAuthWaitQue(_queuePosition);
@@ -489,7 +611,7 @@ namespace HermesProxy.World.Client
             {
                 _queuePosition = packet.ReadUInt32();
                 Log.Print(LogType.Network, $"Position in queue is {_queuePosition}.");
-                if (_authentication.Task.IsCompleted && GetSession().RealmSocket != null)
+                if (_authentication.Task.IsCompleted && GetSession()?.RealmSocket != null)
                     GetSession().RealmSocket.SendAuthWaitQue(_queuePosition);
                 _authentication.TrySetResult(true);
             }
@@ -505,15 +627,15 @@ namespace HermesProxy.World.Client
             if (!IsConnected() || (_authentication.Task.IsCompleted && !IsAuthenticated()))
                 return;
 
-            WorldPacket packet = new WorldPacket(Opcode.CMSG_PING);
+            using WorldPacket packet = new WorldPacket(Opcode.CMSG_PING);
             packet.WriteUInt32(ping);
             packet.WriteUInt32(latency);
             SendPacket(packet);
         }
 
-        public void InitializePacketHandlers()
+        static Dictionary<Opcode, Action<WorldClient, WorldPacket>> BuildStaticPacketHandlers()
         {
-            _packetHandlers = new();
+            var handlers = new Dictionary<Opcode, Action<WorldClient, WorldPacket>>();
 
             foreach (var methodInfo in typeof(WorldClient).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic))
             {
@@ -525,9 +647,9 @@ namespace HermesProxy.World.Client
                     if (msgAttr.Opcode == Opcode.MSG_NULL_ACTION)
                         continue;
 
-                    if (_packetHandlers.ContainsKey(msgAttr.Opcode))
+                    if (handlers.ContainsKey(msgAttr.Opcode))
                     {
-                        Log.Print(LogType.Error, $"Tried to override OpcodeHandler of {_packetHandlers[msgAttr.Opcode]} with {methodInfo.Name} (Opcode {msgAttr.Opcode})");
+                        Log.Print(LogType.Error, $"Tried to override OpcodeHandler of {handlers[msgAttr.Opcode]} with {methodInfo.Name} (Opcode {msgAttr.Opcode})");
                         continue;
                     }
 
@@ -544,11 +666,12 @@ namespace HermesProxy.World.Client
                         continue;
                     }
 
-                    var del = (Action<WorldPacket>)Delegate.CreateDelegate(typeof(Action<WorldPacket>), this, methodInfo);
-
-                    _packetHandlers[msgAttr.Opcode] = del;
+                    var del = (Action<WorldClient, WorldPacket>)Delegate.CreateDelegate(typeof(Action<WorldClient, WorldPacket>), methodInfo);
+                    handlers[msgAttr.Opcode] = del;
                 }
             }
+
+            return handlers;
         }
     }
 }

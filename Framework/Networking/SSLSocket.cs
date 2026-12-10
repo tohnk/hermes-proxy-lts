@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -22,6 +22,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Framework.Networking
@@ -32,6 +33,9 @@ namespace Framework.Networking
         internal SslStream _stream;
         IPEndPoint _remoteEndPoint;
         byte[] _receiveBuffer;
+        readonly SemaphoreSlim _writeLock = new(1, 1);
+        int _closed;
+        int _disposed;
 
         protected SSLSocket(Socket socket)
         {
@@ -39,20 +43,24 @@ namespace Framework.Networking
             _remoteEndPoint = (IPEndPoint)_socket.RemoteEndPoint;
             _receiveBuffer = new byte[ushort.MaxValue];
 
-            _stream = new SslStream(new NetworkStream(socket), false);
+            _stream = new SslStream(new NetworkStream(socket, ownsSocket: false), false);
         }
 
         public virtual void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
             _receiveBuffer = null;
-            _stream.Dispose();
+            try { _stream?.Dispose(); } catch { }
+            try { _socket?.Dispose(); } catch { }
         }
 
         public abstract void Accept();
 
         public virtual bool Update()
         {
-            return _socket.Connected;
+            return IsOpen();
         }
 
         public IPEndPoint GetRemoteIpEndPoint()
@@ -67,18 +75,24 @@ namespace Framework.Networking
 
             try
             {
-                var result = await _stream.ReadAsync(_receiveBuffer, 0, _receiveBuffer.Length);
+                var buffer = _receiveBuffer;
+                if (buffer == null)
+                    return;
+
+                var result = await _stream.ReadAsync(buffer, 0, buffer.Length);
                 if (result == 0)
                 {
                     CloseSocket();
                     return;
                 }
 
-                ReadHandler(_receiveBuffer, result);
+                await ReadHandler(buffer, result);
             }
             catch (Exception ex)
             {
-                Log.outException(ex);
+                if (Volatile.Read(ref _closed) == 0)
+                    Log.outException(ex);
+                CloseSocket();
             }
         }
 
@@ -88,7 +102,7 @@ namespace Framework.Networking
             {
                 await _stream.AuthenticateAsServerAsync(certificate, false, SslProtocols.Tls12, false);
             }
-            catch(Exception ex)
+            catch (Exception ex)
             {
                 Log.outException(ex);
                 CloseSocket();
@@ -102,12 +116,63 @@ namespace Framework.Networking
 
         public async Task AsyncWrite(byte[] data)
         {
-            if (!IsOpen())
+            if (data == null || data.Length == 0 || !IsOpen())
                 return;
+
+            bool lockTaken = false;
+            try
+            {
+                await _writeLock.WaitAsync();
+                lockTaken = true;
+
+                if (!IsOpen())
+                    return;
+
+                await _stream.WriteAsync(data, 0, data.Length);
+            }
+            catch (Exception ex)
+            {
+                if (Volatile.Read(ref _closed) == 0)
+                    Log.outException(ex);
+                CloseSocket();
+            }
+            finally
+            {
+                if (lockTaken)
+                    _writeLock.Release();
+            }
+        }
+
+        public void CloseSocket()
+        {
+            if (Interlocked.Exchange(ref _closed, 1) != 0)
+                return;
+
+            if (_socket != null)
+            {
+                try
+                {
+                    if (_socket.Connected)
+                        _socket.Shutdown(SocketShutdown.Both);
+                }
+                catch (Exception ex)
+                {
+                    Log.Print(LogType.Network, $"SSLSocket.CloseSocket: {GetRemoteIpEndPoint()} errored when shutting down socket: {ex.Message}");
+                }
+
+                try
+                {
+                    _socket.Close();
+                }
+                catch (Exception ex)
+                {
+                    Log.Print(LogType.Network, $"SSLSocket.CloseSocket: {GetRemoteIpEndPoint()} errored when closing socket: {ex.Message}");
+                }
+            }
 
             try
             {
-                await _stream.WriteAsync(data, 0, data.Length);
+                OnClose();
             }
             catch (Exception ex)
             {
@@ -115,22 +180,12 @@ namespace Framework.Networking
             }
         }
 
-        public void CloseSocket()
-        {
-            try
-            {
-                _socket.Shutdown(SocketShutdown.Both);
-                _socket.Close();
-            }
-            catch (Exception ex)
-            {
-                Log.Print(LogType.Network, $"WorldSocket.CloseSocket: {GetRemoteIpEndPoint()} errored when shutting down socket: {ex.Message}");
-            }
-        }
-
         public virtual void OnClose() { Dispose(); }
 
-        public bool IsOpen() { return _socket.Connected; }
+        public bool IsOpen()
+        {
+            return Volatile.Read(ref _closed) == 0 && _socket != null && _socket.Connected;
+        }
 
         public void SetNoDelay(bool enable)
         {

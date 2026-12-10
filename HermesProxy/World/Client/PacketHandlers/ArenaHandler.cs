@@ -1,4 +1,4 @@
-﻿using HermesProxy.Enums;
+using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using HermesProxy.World.Server.Packets;
@@ -14,12 +14,7 @@ namespace HermesProxy.World.Client
         void HandleArenaTeamQueryResponse(WorldPacket packet)
         {
             uint teamId = packet.ReadUInt32();
-            ArenaTeamData team;
-            if (!GetSession().GameState.ArenaTeams.TryGetValue(teamId, out team))
-            {
-                team = new ArenaTeamData();
-                GetSession().GameState.ArenaTeams.Add(teamId, team);
-            }
+            ArenaTeamData team = GetSession().GameState.ArenaTeams.GetOrAdd(teamId, _ => new ArenaTeamData());
 
             team.Name = packet.ReadCString();
             team.TeamSize = packet.ReadUInt32();
@@ -34,12 +29,7 @@ namespace HermesProxy.World.Client
         void HandleArenaTeamStats(WorldPacket packet)
         {
             uint teamId = packet.ReadUInt32();
-            ArenaTeamData team;
-            if (!GetSession().GameState.ArenaTeams.TryGetValue(teamId, out team))
-            {
-                team = new ArenaTeamData();
-                GetSession().GameState.ArenaTeams.Add(teamId, team);
-            }
+            ArenaTeamData team = GetSession().GameState.ArenaTeams.GetOrAdd(teamId, _ => new ArenaTeamData());
 
             team.Rating = packet.ReadUInt32();
             team.WeekPlayed = packet.ReadUInt32();

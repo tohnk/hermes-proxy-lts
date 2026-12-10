@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -77,12 +77,8 @@ public class RealmManager
 
     public void AddRealm(uint id, string name, string externalAddress, ushort port, RealmType type, RealmFlags flags, byte characterCount, byte timezone, float populationLevel)
     {
-        Dictionary<RealmId, string> existingRealms = new Dictionary<RealmId, string>();
-        foreach (var p in _realms)
-            existingRealms[p.Key] = p.Value.Name;
-
         var realm = new Realm();
-        realm.Name = name;
+        realm.SetName(name);
         realm.ExternalAddress = externalAddress;
 
         realm.Port = port;
@@ -100,27 +96,33 @@ public class RealmManager
         realm.Build = (uint)Framework.Settings.ClientBuild;
 
         realm.Id = new RealmId(placeholderRegion, placeholderBattlegroup, id);
+        bool existed = _realms.ContainsKey(realm.Id);
         UpdateRealm(realm);
 
-        if (!existingRealms.ContainsKey(realm.Id))
+        if (!existed)
             Log.Print(LogType.Server, $"Added realm \"{realm.Name}\" at {realm.ExternalAddress}:{realm.Port}");
         else
-            Log.Print(LogType.Server, $"Updating realm \"{realm.Name}\" at { realm.ExternalAddress}:{realm.Port}");
-
-        existingRealms.Remove(realm.Id);
+            Log.Print(LogType.Server, $"Updating realm \"{realm.Name}\" at {realm.ExternalAddress}:{realm.Port}");
     }
 
     public void UpdateRealms(List<RealmInfo> authRealmList)
     {
-        _realms.Clear();
+        var activeIds = new HashSet<RealmId>();
 
-        // Circle through results and add them to the realm map
+        // Upsert current realms first so concurrent readers never observe an empty map.
         if (authRealmList != null)
         {
             foreach (var authRealmEntry in authRealmList)
             {
+                activeIds.Add(new RealmId(placeholderRegion, placeholderBattlegroup, authRealmEntry.ID));
                 AddRealm(authRealmEntry.ID, authRealmEntry.Name, authRealmEntry.Address, authRealmEntry.Port, authRealmEntry.Type, authRealmEntry.Flags, authRealmEntry.CharacterCount, authRealmEntry.Timezone, authRealmEntry.Population);
             }
+        }
+
+        foreach (var existingId in _realms.Keys)
+        {
+            if (!activeIds.Contains(existingId))
+                _realms.TryRemove(existingId, out _);
         }
     }
 
@@ -265,6 +267,9 @@ public class RealmManager
 
     public BattlenetRpcErrorCode JoinRealm(GlobalSessionData globalSession, uint realmAddress, uint build, IPAddress clientAddress, byte[] clientSecret, string accountName, Bgs.Protocol.GameUtilities.V1.ClientResponse response)
     {
+        if (globalSession == null || clientSecret == null || clientSecret.Length == 0 || string.IsNullOrEmpty(accountName))
+            return BattlenetRpcErrorCode.WowServicesInvalidJoinTicket;
+
         globalSession.RealmId = new RealmId(realmAddress);
         Realm realm = GetRealm(globalSession.RealmId);
         if (realm != null)
@@ -288,6 +293,8 @@ public class RealmManager
             byte[] keyData = clientSecret.ToArray().Combine(serverSecret);
 
             globalSession.SessionKey = keyData;
+            globalSession.IsChangingRealm = globalSession.RealmSocket != null;
+            BNetServer.BnetSessionTicketStorage.AddNewSessionByName(accountName, globalSession);
 
             response.Attribute.AddBlob("Param_RealmJoinTicket", ByteString.CopyFrom(accountName, Encoding.UTF8));
             response.Attribute.AddBlob("Param_ServerAddresses", ByteString.CopyFrom(compressed));

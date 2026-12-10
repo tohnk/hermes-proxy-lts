@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -16,6 +16,8 @@
  */
 
 using Framework.Logging;
+using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 
@@ -29,7 +31,7 @@ namespace Framework.Networking
         Thread _thread;
 
         List<TSocketType> _Sockets = new List<TSocketType>();
-        List<TSocketType> _newSockets = new List<TSocketType>();
+        ConcurrentQueue<TSocketType> _newSockets = new ConcurrentQueue<TSocketType>();
 
         public void Stop()
         {
@@ -48,19 +50,19 @@ namespace Framework.Networking
 
         public void Wait()
         {
-            _thread.Join();
+            _thread?.Join();
             _thread = null;
         }
 
         public int GetConnectionCount()
         {
-            return _connections;
+            return Volatile.Read(ref _connections);
         }
 
         public virtual void AddSocket(TSocketType sock)
         {
             Interlocked.Increment(ref _connections);
-            _newSockets.Add(sock);
+            _newSockets.Enqueue(sock);
             SocketAdded(sock);
         }
 
@@ -70,22 +72,16 @@ namespace Framework.Networking
 
         void AddNewSockets()
         {
-            if (_newSockets.Empty())
-                return;
-
-            foreach (var socket in _newSockets.ToArray())
+            while (_newSockets.TryDequeue(out var socket))
             {
                 if (!socket.IsOpen())
                 {
                     SocketRemoved(socket);
-
                     Interlocked.Decrement(ref _connections);
                 }
                 else
                     _Sockets.Add(socket);
             }
-
-            _newSockets.Clear();
         }
 
         void Run()
@@ -99,21 +95,38 @@ namespace Framework.Networking
 
                 uint tickStart = Time.GetMSTime();
 
-                AddNewSockets();
-
-                for (var i =0; i < _Sockets.Count; ++i)
+                try
                 {
-                    TSocketType socket = _Sockets[i];
-                    if (!socket.Update())
+                    AddNewSockets();
+
+                    for (int i = _Sockets.Count - 1; i >= 0; --i)
                     {
-                        if (socket.IsOpen())
-                            socket.CloseSocket();
+                        TSocketType socket = _Sockets[i];
+                        bool alive = false;
+                        try
+                        {
+                            alive = socket.Update();
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.outException(ex);
+                        }
 
-                        SocketRemoved(socket);
+                        if (!alive)
+                        {
+                            if (socket.IsOpen())
+                                socket.CloseSocket();
 
-                        --_connections;
-                        _Sockets.Remove(socket);
+                            SocketRemoved(socket);
+
+                            Interlocked.Decrement(ref _connections);
+                            _Sockets.RemoveAt(i);
+                        }
                     }
+                }
+                catch (Exception ex)
+                {
+                    Log.outException(ex);
                 }
 
                 uint diff = Time.GetMSTimeDiffToNow(tickStart);
@@ -121,7 +134,7 @@ namespace Framework.Networking
             }
 
             Log.Print(LogType.Network, "Network Thread exits");
-            _newSockets.Clear();
+            while (_newSockets.TryDequeue(out _)) { }
             _Sockets.Clear();
         }
     }

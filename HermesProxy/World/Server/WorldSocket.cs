@@ -66,9 +66,11 @@ namespace HermesProxy.World.Server
         RealmId _realmId;
 
         ZLib.z_stream _compressionStream;
-        ConcurrentDictionary<Opcode, PacketHandler> _clientPacketTable = new();
+        static readonly ConcurrentDictionary<Opcode, PacketHandler> _clientPacketTable = InitializePacketHandlers();
         GlobalSessionData _globalSession;
-        System.Threading.Mutex _sendMutex = new System.Threading.Mutex();
+        readonly object _sendLock = new();
+        volatile bool _isAuthenticated;
+        volatile bool _encryptionSent;
 
         private BnetServices.ServiceManager _bnetRpc;
 
@@ -82,15 +84,23 @@ namespace HermesProxy.World.Server
 
             _headerBuffer = new SocketBuffer(HeaderSize);
             _packetBuffer = new SocketBuffer(0);
-
-            InitializePacketHandlers();
         }
 
         public override void Dispose()
         {
+            lock (_sendLock)
+            {
+                if (_compressionStream != null)
+                {
+                    ZLib.deflateEnd(_compressionStream);
+                    _compressionStream = null;
+                }
+
+                _worldCrypt?.Dispose();
+            }
+
             _serverChallenge = null;
             _sessionKey = null;
-            _compressionStream = null;
 
             base.Dispose();
         }
@@ -118,60 +128,73 @@ namespace HermesProxy.World.Server
 
         void InitializeHandler(SocketAsyncEventArgs args)
         {
-            if (args.SocketError != SocketError.Success)
+            if (args.SocketError != SocketError.Success || args.BytesTransferred <= 0)
             {
                 CloseSocket();
                 return;
             }
 
-            if (args.BytesTransferred > 0)
+            int offset = args.Offset;
+            int bytesTransferred = args.BytesTransferred;
+
+            if (_packetBuffer.GetRemainingSpace() > 0)
             {
+                // need to receive the header
+                int readHeaderSize = Math.Min(bytesTransferred, _packetBuffer.GetRemainingSpace());
+                _packetBuffer.Write(args.Buffer, offset, readHeaderSize);
+
                 if (_packetBuffer.GetRemainingSpace() > 0)
                 {
-                    // need to receive the header
-                    int readHeaderSize = Math.Min(args.BytesTransferred, _packetBuffer.GetRemainingSpace());
-                    _packetBuffer.Write(args.Buffer, 0, readHeaderSize);
-
-                    if (_packetBuffer.GetRemainingSpace() > 0)
-                    {
-                        // Couldn't receive the whole header this time.
-                        AsyncReadWithCallback(InitializeHandler);
-                        return;
-                    }
-
-                    ByteBuffer buffer = new(_packetBuffer.GetData());
-                    string initializer = buffer.ReadString((uint)ClientConnectionInitialize.Length);
-                    if (initializer != ClientConnectionInitialize)
-                    {
-                        CloseSocket();
-                        return;
-                    }
-
-                    byte terminator = buffer.ReadUInt8();
-                    if (terminator != '\n')
-                    {
-                        CloseSocket();
-                        return;
-                    }
-
-                    // Initialize the zlib stream
-                    _compressionStream = new ZLib.z_stream();
-
-                    // Initialize the deflate algo...
-                    var z_res1 = ZLib.deflateInit2(_compressionStream, 1, 8, -15, 8, 0);
-                    if (z_res1 != 0)
-                    {
-                        CloseSocket();
-                        Log.Print(LogType.Error, $"Can't initialize packet compression (zlib: deflateInit2_) Error code: {z_res1}");
-                        return;
-                    }
-
-                    _packetBuffer.Resize(0);
-                    _packetBuffer.Reset();
-                    HandleSendAuthSession();
-                    AsyncRead();
+                    // Couldn't receive the whole header this time.
+                    AsyncReadWithCallback(InitializeHandler);
                     return;
                 }
+
+                ByteBuffer buffer = new(_packetBuffer.GetData());
+                string initializer = buffer.ReadString((uint)ClientConnectionInitialize.Length);
+                if (initializer != ClientConnectionInitialize)
+                {
+                    CloseSocket();
+                    return;
+                }
+
+                byte terminator = buffer.ReadUInt8();
+                if (terminator != '\n')
+                {
+                    CloseSocket();
+                    return;
+                }
+
+                // Initialize the zlib stream
+                var stream = new ZLib.z_stream();
+
+                // Initialize the deflate algo...
+                var z_res1 = ZLib.deflateInit2(stream, 1, 8, -15, 8, 0);
+                if (z_res1 != 0)
+                {
+                    CloseSocket();
+                    Log.Print(LogType.Error, $"Can't initialize packet compression (zlib: deflateInit2_) Error code: {z_res1}");
+                    return;
+                }
+
+                lock (_sendLock)
+                {
+                    _compressionStream = stream;
+                }
+
+                _packetBuffer.Resize(0);
+                _packetBuffer.Reset();
+                HandleSendAuthSession();
+
+                int remaining = bytesTransferred - readHeaderSize;
+                if (remaining > 0)
+                {
+                    if (!ProcessReceivedBytes(args.Buffer, offset + readHeaderSize, remaining))
+                        return;
+                }
+
+                AsyncRead();
+                return;
             }
         }
 
@@ -180,14 +203,26 @@ namespace HermesProxy.World.Server
             if (!IsOpen())
                 return;
 
-            int currentReadIndex = 0;
-            while (currentReadIndex < args.BytesTransferred)
+            if (!ProcessReceivedBytes(args.Buffer, args.Offset, args.BytesTransferred))
+                return;
+
+            AsyncRead();
+        }
+
+        bool ProcessReceivedBytes(byte[] buffer, int offset, int count)
+        {
+            if (!IsOpen())
+                return false;
+
+            int currentReadIndex = offset;
+            int endOffset = offset + count;
+            while (currentReadIndex < endOffset)
             {
                 if (_headerBuffer.GetRemainingSpace() > 0)
                 {
                     // need to receive the header
-                    int readHeaderSize = Math.Min(args.BytesTransferred - currentReadIndex, _headerBuffer.GetRemainingSpace());
-                    _headerBuffer.Write(args.Buffer, currentReadIndex, readHeaderSize);
+                    int readHeaderSize = Math.Min(endOffset - currentReadIndex, _headerBuffer.GetRemainingSpace());
+                    _headerBuffer.Write(buffer, currentReadIndex, readHeaderSize);
                     currentReadIndex += readHeaderSize;
 
                     if (_headerBuffer.GetRemainingSpace() > 0)
@@ -197,7 +232,7 @@ namespace HermesProxy.World.Server
                     if (!ReadHeader())
                     {
                         CloseSocket();
-                        return;
+                        return false;
                     }
                 }
 
@@ -205,8 +240,8 @@ namespace HermesProxy.World.Server
                 if (_packetBuffer.GetRemainingSpace() > 0)
                 {
                     // need more data in the payload
-                    int readDataSize = Math.Min(args.BytesTransferred - currentReadIndex, _packetBuffer.GetRemainingSpace());
-                    _packetBuffer.Write(args.Buffer, currentReadIndex, readDataSize);
+                    int readDataSize = Math.Min(endOffset - currentReadIndex, _packetBuffer.GetRemainingSpace());
+                    _packetBuffer.Write(buffer, currentReadIndex, readDataSize);
                     currentReadIndex += readDataSize;
 
                     if (_packetBuffer.GetRemainingSpace() > 0)
@@ -221,17 +256,23 @@ namespace HermesProxy.World.Server
                     if (result != ReadDataHandlerResult.WaitingForQuery)
                         CloseSocket();
 
-                    return;
+                    return false;
                 }
             }
 
-            AsyncRead();
+            return true;
         }
 
         bool ReadHeader()
         {
             PacketHeader header = new();
             header.Read(_headerBuffer.GetData());
+
+            if (!header.IsValidSize())
+            {
+                Log.Print(LogType.Error, $"WorldSocket.ReadHeader(): client {GetRemoteIpAddress()} sent malformed packet (size: {header.Size})");
+                return false;
+            }
 
             _packetBuffer.Resize(header.Size);
             return true;
@@ -241,6 +282,12 @@ namespace HermesProxy.World.Server
         {
             PacketHeader header = new();
             header.Read(_headerBuffer.GetData());
+
+            if (!header.IsValidSize())
+            {
+                Log.Print(LogType.Error, $"WorldSocket.ReadData(): client {GetRemoteIpAddress()} sent malformed packet (size: {header.Size})");
+                return ReadDataHandlerResult.Error;
+            }
 
             if (!_worldCrypt.Decrypt(_packetBuffer.GetData(), header.Tag))
             {
@@ -255,10 +302,28 @@ namespace HermesProxy.World.Server
 
             Log.PrintNet(LogType.Debug, LogNetDir.C2P, $"Received opcode {opcode.ToString()} ({packet.GetOpcode()}).");
 
-            if (opcode != Opcode.CMSG_HOTFIX_REQUEST && !header.IsValidSize())
+            if (!_isAuthenticated)
             {
-                Log.Print(LogType.Error, $"WorldSocket.ReadHeaderHandler(): client {GetRemoteIpAddress()} sent malformed packet (size: {header.Size})");
-                return ReadDataHandlerResult.Error;
+                if (opcode != Opcode.CMSG_AUTH_SESSION &&
+                    opcode != Opcode.CMSG_AUTH_CONTINUED_SESSION &&
+                    opcode != Opcode.CMSG_PING &&
+                    opcode != Opcode.CMSG_KEEP_ALIVE)
+                {
+                    Log.Print(LogType.Error, $"WorldSocket.ReadData(): client {GetRemoteIpAddress()} sent disallowed pre-auth opcode {opcode} ({packet.GetOpcode()}).");
+                    return ReadDataHandlerResult.Error;
+                }
+            }
+            else if (!_worldCrypt.IsInitialized)
+            {
+                if (opcode != Opcode.CMSG_ENTER_ENCRYPTED_MODE_ACK &&
+                    opcode != Opcode.CMSG_PING &&
+                    opcode != Opcode.CMSG_KEEP_ALIVE &&
+                    opcode != Opcode.CMSG_ENABLE_NAGLE &&
+                    opcode != Opcode.CMSG_LOG_DISCONNECT)
+                {
+                    Log.Print(LogType.Error, $"WorldSocket.ReadData(): client {GetRemoteIpAddress()} sent opcode {opcode} ({packet.GetOpcode()}) before encrypted mode ACK.");
+                    return ReadDataHandlerResult.Error;
+                }
             }
 
             switch (opcode)
@@ -266,17 +331,22 @@ namespace HermesProxy.World.Server
                 case Opcode.CMSG_PING:
                     Ping ping = new(packet);
                     ping.Read();
-                    if (_connectType == ConnectionType.Realm && GetSession().WorldClient != null && GetSession().WorldClient.IsConnected() && GetSession().WorldClient.IsAuthenticated())
-                        GetSession().WorldClient.SendPing(ping.Serial, ping.Latency);
+                    var pingSession = GetSession();
+                    if (_connectType == ConnectionType.Realm && pingSession?.WorldClient != null && pingSession.WorldClient.IsConnected() && pingSession.WorldClient.IsAuthenticated())
+                        pingSession.WorldClient.SendPing(ping.Serial, ping.Latency);
                     else
                         HandlePing(ping);
                     break;
                 case Opcode.CMSG_AUTH_SESSION:
+                    if (_isAuthenticated || _encryptionSent)
+                        return ReadDataHandlerResult.Error;
                     AuthSession authSession = new(packet);
                     authSession.Read();
                     HandleAuthSession(authSession);
                     return ReadDataHandlerResult.WaitingForQuery;
                 case Opcode.CMSG_AUTH_CONTINUED_SESSION:
+                    if (_isAuthenticated || _encryptionSent)
+                        return ReadDataHandlerResult.Error;
                     AuthContinuedSession authContinuedSession = new(packet);
                     authContinuedSession.Read();
                     HandleAuthContinuedSession(authContinuedSession);
@@ -286,17 +356,21 @@ namespace HermesProxy.World.Server
                 case Opcode.CMSG_LOG_DISCONNECT:
                     uint reason = packet.ReadUInt32();
                     Log.Print(LogType.Server, $"Client disconnected with reason {reason}.");
-                    if (_connectType == ConnectionType.Realm)
+                    var disconnectSession = GetSession();
+                    if (disconnectSession != null)
                     {
-                        if (GetSession().AuthClient != null)
-                            GetSession().AuthClient.Disconnect();
-                        if (GetSession().WorldClient != null)
-                            GetSession().WorldClient.Disconnect();
-                    } 
-                    if (GetSession().ModernSniff != null)
-                    {
-                        GetSession().ModernSniff.CloseFile();
-                        GetSession().ModernSniff = null;
+                        if (_connectType == ConnectionType.Realm)
+                        {
+                            if (!disconnectSession.IsChangingRealm && disconnectSession.AuthClient != null)
+                                disconnectSession.AuthClient.Disconnect();
+                            if (disconnectSession.WorldClient != null)
+                                disconnectSession.WorldClient.Disconnect();
+                        }
+                        if (disconnectSession.ModernSniff != null)
+                        {
+                            disconnectSession.ModernSniff.CloseFile();
+                            disconnectSession.ModernSniff = null;
+                        }
                     }
 
                     break;
@@ -324,6 +398,9 @@ namespace HermesProxy.World.Server
 
         public void HandlePacket(WorldPacket packet)
         {
+            if (!_isAuthenticated || GetSession() == null)
+                return;
+
             Opcode universalOpcode = packet.GetUniversalOpcode(isModern: true);
             var handler = GetHandler(universalOpcode);
             if (handler != null)
@@ -334,8 +411,9 @@ namespace HermesProxy.World.Server
 
         private void SendPacketToServer(WorldPacket packet, Opcode delayUntilOpcode = Opcode.MSG_NULL_ACTION)
         {
-            if (GetSession().WorldClient != null)
-                GetSession().WorldClient.SendPacketToServer(packet, delayUntilOpcode);
+            var worldClient = GetSession()?.WorldClient;
+            if (worldClient != null)
+                worldClient.SendPacketToServer(packet, delayUntilOpcode);
             else
                 Log.Print(LogType.Error, $"Attempt to send opcode {packet.GetUniversalOpcode(false)} ({packet.GetOpcode()}) while WorldClient is disconnected!");
         }
@@ -351,70 +429,96 @@ namespace HermesProxy.World.Server
             if (!IsOpen())
             {
                 Log.PrintNet(LogType.Error, LogNetDir.P2C, $"Can't send {packet.GetUniversalOpcode()}, socket is closed!");
-                if (GetSession() != null)
+                var closedSession = GetSession();
+                if (closedSession != null)
                 {
-                    if (GetSession().RealmSocket == this)
-                        GetSession().RealmSocket = null;
-                    else if (GetSession().InstanceSocket == this)
-                        GetSession().InstanceSocket = null;
-                    GetSession().OnDisconnect();
+                    if (ReferenceEquals(closedSession.RealmSocket, this))
+                    {
+                        closedSession.RealmSocket = null;
+                        if (closedSession.IsChangingRealm)
+                            closedSession.OnRealmSwitchDisconnect();
+                        else
+                            closedSession.OnDisconnect();
+                    }
+                    else if (ReferenceEquals(closedSession.InstanceSocket, this))
+                    {
+                        closedSession.InstanceSocket = null;
+                    }
                 }
                 return;
             }
 
             packet.WritePacketData();
-            if (GetSession() != null)
-                packet.LogPacket(ref GetSession().ModernSniff);
+            var session = GetSession();
+            if (session != null)
+                packet.LogPacket(ref session.ModernSniff);
 
-            _sendMutex.WaitOne();
-            var data = packet.GetData();
-            Opcode universalOpcode = packet.GetUniversalOpcode();
-            ushort opcode = (ushort)packet.GetOpcode();
-
-            Log.PrintNet(LogType.Debug, LogNetDir.P2C, $"Sending opcode {universalOpcode} ({(uint)opcode}).");
-
-            ByteBuffer buffer = new();
-
-            int packetSize = data.Length;
-            if (packetSize > 0x400 && _worldCrypt.IsInitialized)
+            bool encryptFailed = false;
+            lock (_sendLock)
             {
-                byte[] compressedData;
-                uint compressedSize = CompressPacket(data, opcode, out compressedData);
-                if (compressedSize > 0)
+                if (!IsOpen())
+                    return;
+
+                var data = packet.GetData();
+                Opcode universalOpcode = packet.GetUniversalOpcode();
+                ushort opcode = (ushort)packet.GetOpcode();
+
+                Log.PrintNet(LogType.Debug, LogNetDir.P2C, $"Sending opcode {universalOpcode} ({(uint)opcode}).");
+
+                ByteBuffer buffer = new();
+
+                int packetSize = data.Length;
+                if (packetSize > 0x400 && _worldCrypt.IsInitialized && _compressionStream != null)
                 {
-                    byte[] opcodeBytes = new byte[2];
-                    BinaryPrimitives.WriteUInt16LittleEndian(opcodeBytes, opcode);
+                    ushort compressedOpcode = (ushort)ModernVersion.GetCurrentOpcode(Opcode.SMSG_COMPRESSED_PACKET);
+                    if (compressedOpcode != 0)
+                    {
+                        byte[] compressedData;
+                        uint compressedSize = CompressPacket(data, opcode, out compressedData);
+                        if (compressedSize > 0)
+                        {
+                            byte[] opcodeBytes = new byte[2];
+                            BinaryPrimitives.WriteUInt16LittleEndian(opcodeBytes, opcode);
 
-                    buffer.WriteInt32(packetSize + 2);
-                    buffer.WriteUInt32(ZLib.adler32(ZLib.adler32(0x9827D8F1, opcodeBytes, 2), data, (uint)packetSize));
-                    buffer.WriteUInt32(ZLib.adler32(0x9827D8F1, compressedData, compressedSize));
-                    buffer.WriteBytes(compressedData, compressedSize);
+                            buffer.WriteInt32(packetSize + 2);
+                            buffer.WriteUInt32(ZLib.adler32(ZLib.adler32(0x9827D8F1, opcodeBytes, 2), data, (uint)packetSize));
+                            buffer.WriteUInt32(ZLib.adler32(0x9827D8F1, compressedData, compressedSize));
+                            buffer.WriteBytes(compressedData, compressedSize);
 
-                    packetSize = checked((int)(compressedSize + 12));
-                    opcode = (ushort)ModernVersion.GetCurrentOpcode(Opcode.SMSG_COMPRESSED_PACKET);
-                    System.Diagnostics.Trace.Assert(opcode != 0);
+                            packetSize = checked((int)(compressedSize + 12));
+                            opcode = compressedOpcode;
 
-                    data = buffer.GetData();
+                            data = buffer.GetData();
+                        }
+                    }
+                }
+
+                buffer = new ByteBuffer();
+                buffer.WriteUInt16(opcode);
+                buffer.WriteBytes(data);
+                packetSize += 2 /*opcode*/;
+
+                data = buffer.GetData();
+
+                PacketHeader header = new();
+                header.Size = packetSize;
+                if (!_worldCrypt.Encrypt(ref data, ref header.Tag))
+                {
+                    Log.Print(LogType.Error, $"WorldSocket.SendPacket(): failed to encrypt packet {universalOpcode} for {GetRemoteIpAddress()}.");
+                    encryptFailed = true;
+                }
+                else
+                {
+                    ByteBuffer byteBuffer = new();
+                    header.Write(byteBuffer);
+                    byteBuffer.WriteBytes(data);
+
+                    AsyncWrite(byteBuffer.GetData());
                 }
             }
 
-            buffer = new ByteBuffer();
-            buffer.WriteUInt16(opcode);
-            buffer.WriteBytes(data);
-            packetSize += 2 /*opcode*/;
-
-            data = buffer.GetData();
-
-            PacketHeader header = new();
-            header.Size = packetSize;
-            _worldCrypt.Encrypt(ref data, ref header.Tag);
-
-            ByteBuffer byteBuffer = new();
-            header.Write(byteBuffer);
-            byteBuffer.WriteBytes(data);
-
-            AsyncWrite(byteBuffer.GetData());
-            _sendMutex.ReleaseMutex();
+            if (encryptFailed)
+                CloseSocket();
         }
 
         public uint CompressPacket(byte[] data, ushort opcode, out byte[] outData)
@@ -490,6 +594,23 @@ namespace HermesProxy.World.Server
 
         public override void OnClose()
         {
+            var session = _globalSession;
+            if (session != null)
+            {
+                if (ReferenceEquals(session.RealmSocket, this))
+                {
+                    session.RealmSocket = null;
+                    if (session.IsChangingRealm)
+                        session.OnRealmSwitchDisconnect();
+                    else
+                        session.OnDisconnect();
+                }
+                else if (ReferenceEquals(session.InstanceSocket, this))
+                {
+                    session.InstanceSocket = null;
+                }
+            }
+
             base.OnClose();
         }
 
@@ -505,47 +626,62 @@ namespace HermesProxy.World.Server
 
         void HandleAuthSession(AuthSession authSession)
         {
-            _globalSession = BnetSessionTicketStorage.SessionsByName[authSession.RealmJoinTicket];
-            _bnetRpc = new BnetServices.ServiceManager("WorldSocket", this, _globalSession);
+            if (_isAuthenticated || _encryptionSent)
+            {
+                CloseSocket();
+                return;
+            }
+
             HandleAuthSessionCallback(authSession);
         }
 
         void HandleAuthSessionCallback(AuthSession authSession)
         {
-            RealmBuildInfo buildInfo = GetSession().RealmManager.GetBuildInfo(GetSession().Build);
+            var address = GetRemoteIpAddress();
+
+            if (string.IsNullOrEmpty(authSession.RealmJoinTicket) ||
+                !BnetSessionTicketStorage.SessionsByName.TryGetValue(authSession.RealmJoinTicket, out var candidateSession) ||
+                candidateSession == null ||
+                candidateSession.SessionKey == null ||
+                candidateSession.GameAccountInfo == null ||
+                candidateSession.AccountInfo == null)
+            {
+                SendAuthResponseError(BattlenetRpcErrorCode.Denied);
+                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSessionCallback: Unknown or uninitialized realm join ticket '{authSession.RealmJoinTicket}' from {address}.");
+                CloseSocket();
+                return;
+            }
+
+            RealmBuildInfo buildInfo = candidateSession.RealmManager.GetBuildInfo(candidateSession.Build);
             if (buildInfo == null)
             {
                 SendAuthResponseError(BattlenetRpcErrorCode.BadVersion);
-                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSessionCallback: Missing auth seed for realm build {GetSession().Build} ({GetRemoteIpAddress()}).");
+                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSessionCallback: Missing auth seed for realm build {candidateSession.Build} ({address}).");
                 CloseSocket();
-                GetSession().OnDisconnect();
                 return;
             }
 
-            // For hook purposes, we get Remoteaddress at this point.
-            var address = GetRemoteIpAddress();
-
-            string platform = GetSession().OS;
+            string platform = candidateSession.OS;
             if (platform != "Wn64" && platform != "Mc64" && platform != "MacA")
             {
-                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSession: Unknown OS for account: {GetSession().GameAccountInfo.Id} ('{authSession.RealmJoinTicket}') address: {address}");
+                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSession: Unknown OS for account: {candidateSession.GameAccountInfo.Id} ('{authSession.RealmJoinTicket}') address: {address}");
                 CloseSocket();
-                GetSession().OnDisconnect();
                 return;
             }
 
-            // Check that Key and account name are the same on client and server
-            if (!VerifyRealmAuthDigest(buildInfo, platform, GetSession().SessionKey,
-                authSession.LocalChallenge, _serverChallenge, authSession.Digest))
+            // Verify proof of session key BEFORE binding _globalSession or mutating victim state.
+            if (authSession.LocalChallenge == null ||
+                authSession.Digest == null ||
+                !VerifyRealmAuthDigest(buildInfo, platform, candidateSession.SessionKey,
+                    authSession.LocalChallenge, _serverChallenge, authSession.Digest))
             {
-                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSession: Authentication failed for account: {GetSession().GameAccountInfo.Id} ('{authSession.RealmJoinTicket}') address: {address}");
+                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSession: Authentication failed for account: {candidateSession.GameAccountInfo.Id} ('{authSession.RealmJoinTicket}') address: {address}");
                 CloseSocket();
-                GetSession().OnDisconnect();
                 return;
             }
 
             using Sha256 keyData = new();
-            keyData.Finish(GetSession().SessionKey);
+            keyData.Finish(candidateSession.SessionKey);
 
             using HmacSha256 sessionKeyHmac = new(keyData.Digest);
             sessionKeyHmac.Process(_serverChallenge, 16);
@@ -564,22 +700,43 @@ namespace HermesProxy.World.Server
             // only first 16 bytes of the hmac are used
             Buffer.BlockCopy(encryptKeyGen.Digest, 0, _encryptKey, 0, 16);
 
-            GetSession().SessionKey = _sessionKey;
+            _globalSession = candidateSession;
+            _bnetRpc = new BnetServices.ServiceManager("WorldSocket", this, _globalSession);
+            _globalSession.IsChangingRealm = false;
+            _globalSession.SessionKey = _sessionKey;
 
             Log.Print(LogType.Server, $"WorldSocket:HandleAuthSession: Client '{authSession.RealmJoinTicket}' authenticated successfully from {address}.");
 
             _realmId = new RealmId((byte)authSession.RegionID, (byte)authSession.BattlegroupID, authSession.RealmID);
-            GetSession().WorldClient = new Client.WorldClient();
-            if (!GetSession().WorldClient.ConnectToWorldServer(GetSession().RealmManager.GetRealm(_realmId), GetSession()))
+            var targetRealm = _globalSession.RealmManager.GetRealm(_realmId);
+            if (targetRealm == null)
             {
                 SendAuthResponseError(BattlenetRpcErrorCode.BadServer);
-                Log.Print(LogType.Error, "The WorldClient failed to connect to the selected world server!");
-                Session.AccountMetaDataMgr.InvalidateLastSelectedCharacter();
+                Log.Print(LogType.Error, $"WorldSocket.HandleAuthSessionCallback: Unknown realm id {_realmId.GetAddress()} for '{authSession.RealmJoinTicket}'.");
                 CloseSocket();
-                GetSession().OnDisconnect();
+                _globalSession.OnDisconnect();
                 return;
             }
 
+            if (_globalSession.WorldClient != null)
+            {
+                _globalSession.WorldClient.Disconnect();
+                _globalSession.WorldClient = null;
+            }
+
+            _globalSession.WorldClient = new Client.WorldClient();
+            if (!_globalSession.WorldClient.ConnectToWorldServer(targetRealm, _globalSession))
+            {
+                SendAuthResponseError(BattlenetRpcErrorCode.BadServer);
+                Log.Print(LogType.Error, "The WorldClient failed to connect to the selected world server!");
+                Session.AccountMetaDataMgr?.InvalidateLastSelectedCharacter();
+                CloseSocket();
+                _globalSession.OnDisconnect();
+                return;
+            }
+
+            _isAuthenticated = true;
+            _encryptionSent = true;
             SendPacket(new EnterEncryptedMode(_encryptKey, true));
             AsyncRead();
         }
@@ -588,7 +745,7 @@ namespace HermesProxy.World.Server
             byte[] sessionKey, byte[] clientChallenge, byte[] serverChallenge, byte[] digest)
         {
             const int digestSize = 24;
-            if (digest.Length != digestSize)
+            if (buildInfo == null || sessionKey == null || clientChallenge == null || serverChallenge == null || digest == null || digest.Length != digestSize)
                 return false;
 
             bool MatchesSeed(byte[] seed)
@@ -628,6 +785,12 @@ namespace HermesProxy.World.Server
 
         void HandleAuthContinuedSession(AuthContinuedSession authSession)
         {
+            if (_isAuthenticated || _encryptionSent)
+            {
+                CloseSocket();
+                return;
+            }
+
             ConnectToKey key = new();
             _key = key.Raw = authSession.Key;
 
@@ -647,13 +810,22 @@ namespace HermesProxy.World.Server
             ConnectToKey key = new();
             _key = key.Raw = authSession.Key;
 
-            _globalSession = BnetSessionTicketStorage.SessionsByKey[_key];
+            if (!BnetSessionTicketStorage.TryConsumeSessionByKey(_key, out var candidateSession) ||
+                candidateSession == null ||
+                candidateSession.AccountInfo == null ||
+                candidateSession.SessionKey == null ||
+                authSession.LocalChallenge == null)
+            {
+                Log.Print(LogType.Error, $"WorldSocket.HandleAuthContinuedSession: Invalid or already-used connect key from {GetRemoteIpAddress()}.");
+                CloseSocket();
+                return;
+            }
 
             uint accountId = key.AccountId;
-            string login = GetSession().AccountInfo.Login;
-            _sessionKey = GetSession().SessionKey;
+            string login = candidateSession.AccountInfo.Login;
+            byte[] candidateSessionKey = candidateSession.SessionKey;
 
-            using HmacSha256 hmac = new(_sessionKey);
+            using HmacSha256 hmac = new(candidateSessionKey);
             byte[] keyBytes = new byte[8];
             BinaryPrimitives.WriteUInt64LittleEndian(keyBytes, authSession.Key);
             hmac.Process(keyBytes, 8);
@@ -670,6 +842,9 @@ namespace HermesProxy.World.Server
                 return;
             }
 
+            _globalSession = candidateSession;
+            _sessionKey = candidateSessionKey;
+
             using HmacSha256 encryptKeyGen = new(_sessionKey);
             encryptKeyGen.Process(authSession.LocalChallenge, authSession.LocalChallenge.Length);
             encryptKeyGen.Process(_serverChallenge, 16);
@@ -678,20 +853,29 @@ namespace HermesProxy.World.Server
             // only first 16 bytes of the hmac are used
             Buffer.BlockCopy(encryptKeyGen.Digest, 0, _encryptKey, 0, 16);
 
+            _isAuthenticated = true;
+            _encryptionSent = true;
             SendPacket(new EnterEncryptedMode(_encryptKey, true));
             AsyncRead();
         }
 
         public void SendConnectToInstance(ConnectToSerial serial)
         {
-            IPAddress externalIp = IPAddress.Parse(Framework.Settings.ExternalAddress);
+            var session = GetSession();
+            if (session?.AccountInfo == null)
+                return;
+
+            var remoteIp = GetRemoteIpAddress()?.Address;
+            IPAddress externalIp = (remoteIp != null && IPAddress.IsLoopback(remoteIp))
+                ? IPAddress.Loopback
+                : NetworkUtils.ResolveOrDirectIPv64(Framework.Settings.ExternalAddress);
             IPEndPoint instanceAddress = new IPEndPoint(externalIp, Framework.Settings.InstancePort);
             
-            _instanceConnectKey.AccountId = GetSession().AccountInfo.Id;
+            _instanceConnectKey.AccountId = session.AccountInfo.Id;
             _instanceConnectKey.connectionType = ConnectionType.Instance;
             _instanceConnectKey.Key = (uint)RandomNumberGenerator.GetInt32(0, int.MaxValue);
 
-            BnetSessionTicketStorage.AddNewSessionByKey(_instanceConnectKey.Raw, GetSession());
+            BnetSessionTicketStorage.AddNewSessionByKey(_instanceConnectKey.Raw, session);
 
             ConnectTo connectTo = new();
             connectTo.Key = _instanceConnectKey.Raw;
@@ -733,6 +917,12 @@ namespace HermesProxy.World.Server
         }
         void HandleConnectToFailed(ConnectToFailed connectToFailed)
         {
+            if (!_isAuthenticated || GetSession() == null)
+            {
+                CloseSocket();
+                return;
+            }
+
             switch (connectToFailed.Serial)
             {
                 case ConnectToSerial.WorldAttempt1:
@@ -760,23 +950,43 @@ namespace HermesProxy.World.Server
 
         void HandleEnterEncryptedModeAck()
         {
-            _worldCrypt.Initialize(_encryptKey);
+            var session = GetSession();
+            if (!_isAuthenticated || !_encryptionSent || _worldCrypt.IsInitialized || session == null)
+            {
+                Log.Print(LogType.Error, $"WorldSocket.HandleEnterEncryptedModeAck(): unexpected ACK from {GetRemoteIpAddress()}.");
+                CloseSocket();
+                return;
+            }
+
+            lock (_sendLock)
+            {
+                _worldCrypt.Initialize(_encryptKey);
+            }
+
             if (_connectType == ConnectionType.Realm)
             {
-                SendAuthResponse(BattlenetRpcErrorCode.Ok, GetSession().WorldClient.GetQueuePosition());
+                var realm = session.RealmManager.GetRealm(_realmId);
+                if (session.WorldClient == null || realm == null)
+                {
+                    Log.Print(LogType.Error, $"WorldSocket.HandleEnterEncryptedModeAck(): missing WorldClient or Realm for {GetRemoteIpAddress()}.");
+                    CloseSocket();
+                    return;
+                }
+
+                SendAuthResponse(BattlenetRpcErrorCode.Ok, session.WorldClient.GetQueuePosition());
                 SendSetTimeZoneInformation();
                 SendFeatureSystemStatusGlueScreen();
                 SendClientCacheVersion(0);
                 SendAvailableHotfixes();
                 SendBnetConnectionState(1);
-                GetSession().AccountDataMgr = new AccountDataManager(GetSession().Username, GetSession().RealmManager.GetRealm(_realmId).Name);
-                GetSession().RealmSocket = this;
+                session.AccountDataMgr = new AccountDataManager(session.Username, realm.Name);
+                session.RealmSocket = this;
             }
             else
             {
                 Log.Print(LogType.Server, "Client has connected to the instance server.");
                 SendPacket(new ResumeComms(ConnectionType.Instance));
-                GetSession().InstanceSocket = this;
+                session.InstanceSocket = this;
             }
         }
 
@@ -1086,10 +1296,15 @@ namespace HermesProxy.World.Server
 
         public void SendAccountDataTimes()
         {
-            System.Diagnostics.Trace.Assert(_connectType == ConnectionType.Realm);
+            var session = GetSession();
+            if (_connectType != ConnectionType.Realm || session?.AccountDataMgr == null)
+            {
+                Log.Print(LogType.Error, "WorldSocket.SendAccountDataTimes(): called without an active realm session/AccountDataMgr.");
+                return;
+            }
 
-            WowGuid128 guid = GetSession().GameState.CurrentPlayerGuid;
-            GetSession().AccountDataMgr.LoadAllData(guid);
+            WowGuid128 guid = session.GameState.CurrentPlayerGuid;
+            session.AccountDataMgr.LoadAllData(guid);
 
             AccountDataTimes accountData = new AccountDataTimes();
             accountData.PlayerGuid = guid;
@@ -1097,8 +1312,10 @@ namespace HermesProxy.World.Server
 
             int count = ModernVersion.GetAccountDataCount();
             accountData.AccountTimes = new long[count];
-            for (int i = 0; i < count; i++)
-                accountData.AccountTimes[i] = GetSession().AccountDataMgr.Data[i] != null ? GetSession().AccountDataMgr.Data[i].Timestamp : 0;
+            var data = session.AccountDataMgr.Data;
+            int dataLen = data != null ? Math.Min(count, data.Length) : 0;
+            for (int i = 0; i < dataLen; i++)
+                accountData.AccountTimes[i] = data[i] != null ? data[i].Timestamp : 0;
 
             SendPacket(accountData);
         }
@@ -1127,8 +1344,9 @@ namespace HermesProxy.World.Server
             return GetRemoteIpAddress();
         }
 
-        public void InitializePacketHandlers()
+        static ConcurrentDictionary<Opcode, PacketHandler> InitializePacketHandlers()
         {
+            var table = new ConcurrentDictionary<Opcode, PacketHandler>();
             foreach (var methodInfo in typeof(WorldSocket).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic))
             {
                 foreach (var msgAttr in methodInfo.GetCustomAttributes<PacketHandlerAttribute>())
@@ -1139,9 +1357,9 @@ namespace HermesProxy.World.Server
                     if (msgAttr.Opcode == Opcode.MSG_NULL_ACTION)
                         continue;
 
-                    if (_clientPacketTable.ContainsKey(msgAttr.Opcode))
+                    if (table.ContainsKey(msgAttr.Opcode))
                     {
-                        Log.Print(LogType.Error, $"Tried to override OpcodeHandler of {_clientPacketTable[msgAttr.Opcode].ToString()} with {methodInfo.Name} (Opcode {msgAttr.Opcode})");
+                        Log.Print(LogType.Error, $"Tried to override OpcodeHandler of {table[msgAttr.Opcode].ToString()} with {methodInfo.Name} (Opcode {msgAttr.Opcode})");
                         continue;
                     }
 
@@ -1158,9 +1376,10 @@ namespace HermesProxy.World.Server
                         continue;
                     }
 
-                    _clientPacketTable[msgAttr.Opcode] = new PacketHandler(methodInfo, parameters[0].ParameterType);
+                    table[msgAttr.Opcode] = new PacketHandler(methodInfo, parameters[0].ParameterType);
                 }
             }
+            return table;
         }
 
         public class PacketHandler
@@ -1173,11 +1392,12 @@ namespace HermesProxy.World.Server
 
             public void Invoke(WorldSocket session, WorldPacket packet)
             {
-                if (packetType == null)
+                var globalSession = session?.GetSession();
+                if (packetType == null || globalSession == null)
                     return;
 
                 using var clientPacket = (ClientPacket)Activator.CreateInstance(packetType, packet);
-                clientPacket.LogPacket(ref session.GetSession().ModernSniff);
+                clientPacket.LogPacket(ref globalSession.ModernSniff);
                 clientPacket.Read();
                 methodCaller(session, clientPacket);
             }

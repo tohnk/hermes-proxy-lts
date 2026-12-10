@@ -1,9 +1,12 @@
-﻿using HermesProxy.Auth;
+using BNetServer;
+using HermesProxy.Auth;
 using HermesProxy.World;
 using HermesProxy.World.Client;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
 using HermesProxy.World.Server;
+using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -82,6 +85,7 @@ namespace HermesProxy
         public uint LastWhoRequestId;
         public WowGuid128 CurrentPetGuid;
         public uint[] CurrentArenaTeamIds = new uint[3];
+        public readonly object CastStateLock = new();
         public ClientCastRequest CurrentClientNormalCast;  // regular spell casts
         public ClientCastRequest CurrentClientSpecialCast; // next melee or auto repeat spells
         public ClientCastRequest CurrentClientPetCast;
@@ -95,30 +99,30 @@ namespace HermesProxy
         public Dictionary<WowGuid128, Dictionary<byte, int>> UnitAuraDurationLeft = new();
         public Dictionary<WowGuid128, Dictionary<byte, int>> UnitAuraDurationFull = new();
         public Dictionary<WowGuid128, Dictionary<byte, WowGuid128>> UnitAuraCaster = new();
-        public Dictionary<WowGuid128, PlayerCache> CachedPlayers = new();
+        public ConcurrentDictionary<WowGuid128, PlayerCache> CachedPlayers = new();
         public HashSet<WowGuid128> IgnoredPlayers = new();
-        public Dictionary<WowGuid128, uint> PlayerGuildIds = new();
-        public System.Threading.Mutex ObjectCacheMutex = new System.Threading.Mutex();
+        public ConcurrentDictionary<WowGuid128, uint> PlayerGuildIds = new();
+        public readonly object ObjectCacheLock = new();
         public Dictionary<WowGuid128, Dictionary<int, UpdateField>> ObjectCacheLegacy = new();
         public Dictionary<WowGuid128, UpdateFieldsArray> ObjectCacheModern = new();
-        public Dictionary<WowGuid128, ObjectType> OriginalObjectTypes = new();
+        public ConcurrentDictionary<WowGuid128, ObjectType> OriginalObjectTypes = new();
         public Dictionary<WowGuid128, uint[]> ItemGems = new();
-        public Dictionary<uint, Class> CreatureClasses = new();
-        public Dictionary<string, int> ChannelIds = new();
-        public Dictionary<uint, uint> ItemBuyCount = new();
-        public Dictionary<uint, uint> RealSpellToLearnSpell = new();
-        public Dictionary<uint, ArenaTeamData> ArenaTeams = new();
+        public ConcurrentDictionary<uint, Class> CreatureClasses = new();
+        public ConcurrentDictionary<string, int> ChannelIds = new();
+        public ConcurrentDictionary<uint, uint> ItemBuyCount = new();
+        public ConcurrentDictionary<uint, uint> RealSpellToLearnSpell = new();
+        public ConcurrentDictionary<uint, ArenaTeamData> ArenaTeams = new();
         public World.Server.Packets.MailListResult PendingMailListPacket;
         public HashSet<uint> RequestedItemTextIds = new HashSet<uint>();
         public Dictionary<uint, string> ItemTexts = new Dictionary<uint, string>();
-        public Dictionary<uint, uint> BattleFieldQueueTypes = new Dictionary<uint, uint>();
-        public Dictionary<uint, long> BattleFieldQueueTimes = new Dictionary<uint, long>();
+        public ConcurrentDictionary<uint, uint> BattleFieldQueueTypes = new();
+        public ConcurrentDictionary<uint, long> BattleFieldQueueTimes = new();
         public Dictionary<uint, uint> DailyQuestsDone = new Dictionary<uint, uint>();
         public HashSet<WowGuid128> FlagCarrierGuids = new HashSet<WowGuid128>();
         public Dictionary<WowGuid64, ushort> ObjectSpawnCount = new Dictionary<WowGuid64, ushort>();
         public HashSet<WowGuid64> DespawnedGameObjects = new();
         public HashSet<WowGuid128> HunterPetGuids = new HashSet<WowGuid128>();
-        public Dictionary<WowGuid128, Array<ArenaTeamInspectData>> PlayerArenaTeams = new Dictionary<WowGuid128, Array<ArenaTeamInspectData>>();
+        public ConcurrentDictionary<WowGuid128, ArenaTeamInspectData[]> PlayerArenaTeams = new();
         public HashSet<string> AddonPrefixes = new HashSet<string>();
         public Dictionary<byte, Dictionary<byte, int>> FlatSpellMods = new Dictionary<byte, Dictionary<byte, int>>();
         public Dictionary<byte, Dictionary<byte, int>> PctSpellMods = new Dictionary<byte, Dictionary<byte, int>>();
@@ -186,11 +190,15 @@ namespace HermesProxy
             if (OBJECT_FIELD_ENTRY < 0)
                 return 0;
 
-            var updates = GetCachedObjectFieldsLegacy(guid);
-            if (updates == null)
-                return 0;
+            uint itemId;
+            lock (ObjectCacheLock)
+            {
+                if (!ObjectCacheLegacy.TryGetValue(guid, out var updates) || updates == null ||
+                    !updates.TryGetValue(OBJECT_FIELD_ENTRY, out var entryField))
+                    return 0;
 
-            uint itemId = updates[OBJECT_FIELD_ENTRY].UInt32Value;
+                itemId = entryField.UInt32Value;
+            }
             return GameData.GetItemEffectSlot(itemId, spellId);
         }
         public uint GetItemId(WowGuid128 guid)
@@ -199,12 +207,14 @@ namespace HermesProxy
             if (OBJECT_FIELD_ENTRY < 0)
                 return 0;
 
-            var updates = GetCachedObjectFieldsLegacy(guid);
-            if (updates == null)
-                return 0;
+            lock (ObjectCacheLock)
+            {
+                if (!ObjectCacheLegacy.TryGetValue(guid, out var updates) || updates == null ||
+                    !updates.TryGetValue(OBJECT_FIELD_ENTRY, out var entryField))
+                    return 0;
 
-            uint itemId = updates[OBJECT_FIELD_ENTRY].UInt32Value;
-            return itemId;
+                return entryField.UInt32Value;
+            }
         }
         public void SetFlatSpellMod(byte spellMod, byte spellMask, int amount)
         {
@@ -250,26 +260,38 @@ namespace HermesProxy
         }
         public ArenaTeamInspectData GetArenaTeamDataForPlayer(WowGuid128 guid, byte slot)
         {
-            if (PlayerArenaTeams.ContainsKey(guid))
-                return PlayerArenaTeams[guid][slot];
+            if (slot >= 3)
+                return new ArenaTeamInspectData();
+
+            if (PlayerArenaTeams.TryGetValue(guid, out var teams) && teams[slot] != null)
+                return teams[slot];
 
             return new ArenaTeamInspectData();
         }
         public void StoreArenaTeamDataForPlayer(WowGuid128 guid, byte slot, ArenaTeamInspectData team)
         {
-            if (!PlayerArenaTeams.ContainsKey(guid))
-                PlayerArenaTeams.Add(guid, new Array<ArenaTeamInspectData>(3, new ArenaTeamInspectData()));
+            if (slot >= 3)
+                return;
 
-            PlayerArenaTeams[guid][slot] = team;
+            var teams = PlayerArenaTeams.GetOrAdd(guid, _ => new[]
+            {
+                new ArenaTeamInspectData(),
+                new ArenaTeamInspectData(),
+                new ArenaTeamInspectData()
+            });
+
+            teams[slot] = team ?? new ArenaTeamInspectData();
         }
         public WowGuid64 GetInventorySlotItem(int slot)
         {
             int PLAYER_FIELD_INV_SLOT_HEAD = LegacyVersion.GetUpdateField(PlayerField.PLAYER_FIELD_INV_SLOT_HEAD);
-            if (PLAYER_FIELD_INV_SLOT_HEAD >= 0)
+            if (PLAYER_FIELD_INV_SLOT_HEAD >= 0 && CurrentPlayerGuid != null)
             {
-                var updates = GetCachedObjectFieldsLegacy(CurrentPlayerGuid);
-                if (updates != null)
-                    return updates.GetGuidValue(PLAYER_FIELD_INV_SLOT_HEAD + slot * 2).To64();
+                lock (ObjectCacheLock)
+                {
+                    if (ObjectCacheLegacy.TryGetValue(CurrentPlayerGuid, out var updates) && updates != null)
+                        return updates.GetGuidValue(PLAYER_FIELD_INV_SLOT_HEAD + slot * 2).To64();
+                }
             }
             return WowGuid64.Empty;
         }
@@ -334,27 +356,15 @@ namespace HermesProxy
         }
         public long GetBattleFieldQueueTime(uint queueSlot)
         {
-            if (BattleFieldQueueTimes.ContainsKey(queueSlot))
-                return BattleFieldQueueTimes[queueSlot];
-            else
-            {
-                long time = Time.UnixTime;
-                BattleFieldQueueTimes.Add(queueSlot, time);
-                return time;
-            }
+            return BattleFieldQueueTimes.GetOrAdd(queueSlot, _ => Time.UnixTime);
         }
         public void StoreBattleFieldQueueType(uint queueSlot, uint mapOrBgId)
         {
-            if (BattleFieldQueueTypes.ContainsKey(queueSlot))
-                BattleFieldQueueTypes[queueSlot] = mapOrBgId;
-            else
-                BattleFieldQueueTypes.Add(queueSlot, mapOrBgId);
+            BattleFieldQueueTypes[queueSlot] = mapOrBgId;
         }
         public uint GetBattleFieldQueueType(uint queueSlot)
         {
-            if (BattleFieldQueueTypes.ContainsKey(queueSlot))
-                return BattleFieldQueueTypes[queueSlot];
-            return 0;
+            return BattleFieldQueueTypes.TryGetValue(queueSlot, out uint mapOrBgId) ? mapOrBgId : 0;
         }
         public void StoreAuraDurationLeft(WowGuid128 guid, byte slot, int duration, int currentTime)
         {
@@ -509,16 +519,11 @@ namespace HermesProxy
         }
         public void StorePlayerGuildId(WowGuid128 guid, uint guildId)
         {
-            if (PlayerGuildIds.ContainsKey(guid))
-                PlayerGuildIds[guid] = guildId;
-            else
-                PlayerGuildIds.Add(guid, guildId);
+            PlayerGuildIds[guid] = guildId;
         }
         public uint GetPlayerGuildId(WowGuid128 guid)
         {
-            if (PlayerGuildIds.ContainsKey(guid))
-                return PlayerGuildIds[guid];
-            return 0;
+            return PlayerGuildIds.TryGetValue(guid, out uint guildId) ? guildId : 0;
         }
         public uint[] GetGemsForItem(WowGuid128 guid)
         {
@@ -545,74 +550,60 @@ namespace HermesProxy
         }
         public WowGuid128 GetPetGuidByNumber(uint petNumber)
         {
-            ObjectCacheMutex.WaitOne();
-            foreach (var itr in ObjectCacheModern)
+            lock (ObjectCacheLock)
             {
-                if (itr.Key.GetHighType() == HighGuidType.Pet &&
-                    itr.Key.GetEntry() == petNumber)
+                foreach (var itr in ObjectCacheModern)
                 {
-                    ObjectCacheMutex.ReleaseMutex();
-                    return itr.Key;
-                }  
+                    if (itr.Key.GetHighType() == HighGuidType.Pet &&
+                        itr.Key.GetEntry() == petNumber)
+                        return itr.Key;
+                }
             }
-            ObjectCacheMutex.ReleaseMutex();
             return null;
         }
         public void StoreOriginalObjectType(WowGuid128 guid, ObjectType type)
         {
-            if (OriginalObjectTypes.ContainsKey(guid))
-                OriginalObjectTypes[guid] = type;
-            else
-                OriginalObjectTypes.Add(guid, type);
+            OriginalObjectTypes[guid] = type;
         }
         public ObjectType GetOriginalObjectType(WowGuid128 guid)
         {
-            if (OriginalObjectTypes.ContainsKey(guid))
-                return OriginalObjectTypes[guid];
+            if (OriginalObjectTypes.TryGetValue(guid, out ObjectType type))
+                return type;
 
             return guid.GetObjectType();
         }
         public void StoreRealSpell(uint realSpellId, uint learnSpellId)
         {
-            if (RealSpellToLearnSpell.ContainsKey(realSpellId))
-                RealSpellToLearnSpell[realSpellId] = learnSpellId;
-            else
-                RealSpellToLearnSpell.Add(realSpellId, learnSpellId);
+            RealSpellToLearnSpell[realSpellId] = learnSpellId;
         }
         public uint GetLearnSpellFromRealSpell(uint spellId)
         {
-            if (RealSpellToLearnSpell.ContainsKey(spellId))
-                return RealSpellToLearnSpell[spellId];
+            if (RealSpellToLearnSpell.TryGetValue(spellId, out uint learnSpellId))
+                return learnSpellId;
 
             return spellId;
         }
         public void StoreCreatureClass(uint entry, Class classId)
         {
-            if (CreatureClasses.ContainsKey(entry))
-                CreatureClasses[entry] = classId;
-            else
-                CreatureClasses.Add(entry, classId);
+            CreatureClasses[entry] = classId;
         }
         public void SetItemBuyCount(uint itemId, uint buyCount)
         {
-            if (ItemBuyCount.ContainsKey(itemId))
-                ItemBuyCount[itemId] = buyCount;
-            else
-                ItemBuyCount.Add(itemId, buyCount);
+            ItemBuyCount[itemId] = buyCount == 0 ? 1u : buyCount;
         }
         public uint GetItemBuyCount(uint itemId)
         {
-            if (ItemBuyCount.ContainsKey(itemId))
-                return ItemBuyCount[itemId];
+            if (ItemBuyCount.TryGetValue(itemId, out uint count) && count > 0)
+                return count;
 
             return 1;
         }
         public void SetChannelId(string name, int id)
         {
-            if (ChannelIds.ContainsKey(name))
-                ChannelIds[name] = id;
-            else
-                ChannelIds.Add(name, id);
+            if (name == null)
+                return;
+
+            ChannelIds[name] = id;
         }
         public string GetChannelName(int id)
         {
@@ -626,16 +617,16 @@ namespace HermesProxy
 
         public string GetPlayerName(WowGuid128 guid)
         {
-            if (CachedPlayers.ContainsKey(guid))
-            {
-                if (CachedPlayers[guid].Name != null)
-                    return CachedPlayers[guid].Name;
-            }
+            if (CachedPlayers.TryGetValue(guid, out PlayerCache cached) && cached?.Name != null)
+                return cached.Name;
             return "";
         }
 
         public WowGuid128? GetPlayerGuidByName(string name)
         {
+            if (string.IsNullOrEmpty(name))
+                return null;
+
             name = name.Trim().Replace("\0", "");
             foreach (var player in CachedPlayers)
             {
@@ -647,32 +638,35 @@ namespace HermesProxy
 
         public void UpdatePlayerCache(WowGuid128 guid, PlayerCache data)
         {
+            if (data == null)
+                return;
+
             if (data.Name != null)
                 data.Name = data.Name.Trim().Replace("\0", "");
-            if (CachedPlayers.ContainsKey(guid))
+
+            CachedPlayers.AddOrUpdate(guid, data, (_, existing) =>
             {
                 if (!string.IsNullOrEmpty(data.Name))
-                    CachedPlayers[guid].Name = data.Name;
+                    existing.Name = data.Name;
                 if (data.RaceId != Race.None)
-                    CachedPlayers[guid].RaceId = data.RaceId;
+                    existing.RaceId = data.RaceId;
                 if (data.ClassId != Class.None)
-                    CachedPlayers[guid].ClassId = data.ClassId;
+                    existing.ClassId = data.ClassId;
                 if (data.SexId != Gender.None)
-                    CachedPlayers[guid].SexId = data.SexId;
+                    existing.SexId = data.SexId;
                 if (data.Level != 0)
-                    CachedPlayers[guid].Level = data.Level;
-            }
-            else
-                CachedPlayers.Add(guid, data);
+                    existing.Level = data.Level;
+                return existing;
+            });
         }
 
         public Class GetUnitClass(WowGuid128 guid)
         {
-            if (CachedPlayers.ContainsKey(guid))
-                return CachedPlayers[guid].ClassId;
+            if (CachedPlayers.TryGetValue(guid, out PlayerCache player))
+                return player.ClassId;
 
-            if (CreatureClasses.ContainsKey(guid.GetEntry()))
-                return CreatureClasses[guid.GetEntry()];
+            if (CreatureClasses.TryGetValue(guid.GetEntry(), out Class creatureClass))
+                return creatureClass;
 
             return Class.Warrior;
         }
@@ -683,14 +677,15 @@ namespace HermesProxy
             if (fieldIndex < 0)
                 return 0;
 
-            var updates = GetCachedObjectFieldsLegacy(guid);
-            if (updates == null)
-                return 0;
+            lock (ObjectCacheLock)
+            {
+                if (ObjectCacheLegacy.TryGetValue(guid, out var updates) &&
+                    updates != null &&
+                    updates.TryGetValue(fieldIndex, out var updateField))
+                    return updateField.Int32Value;
+            }
 
-            if (!updates.ContainsKey(fieldIndex))
-                return 0;
-
-            return updates[fieldIndex].Int32Value;
+            return 0;
         }
 
         public uint GetLegacyFieldValueUInt32<T>(WowGuid128 guid, T field)
@@ -699,14 +694,15 @@ namespace HermesProxy
             if (fieldIndex < 0)
                 return 0;
 
-            var updates = GetCachedObjectFieldsLegacy(guid);
-            if (updates == null)
-                return 0;
+            lock (ObjectCacheLock)
+            {
+                if (ObjectCacheLegacy.TryGetValue(guid, out var updates) &&
+                    updates != null &&
+                    updates.TryGetValue(fieldIndex, out var updateField))
+                    return updateField.UInt32Value;
+            }
 
-            if (!updates.ContainsKey(fieldIndex))
-                return 0;
-
-            return updates[fieldIndex].UInt32Value;
+            return 0;
         }
 
         public float GetLegacyFieldValueFloat<T>(WowGuid128 guid, T field)
@@ -715,39 +711,34 @@ namespace HermesProxy
             if (fieldIndex < 0)
                 return 0;
 
-            var updates = GetCachedObjectFieldsLegacy(guid);
-            if (updates == null)
-                return 0;
+            lock (ObjectCacheLock)
+            {
+                if (ObjectCacheLegacy.TryGetValue(guid, out var updates) &&
+                    updates != null &&
+                    updates.TryGetValue(fieldIndex, out var updateField))
+                    return updateField.FloatValue;
+            }
 
-            if (!updates.ContainsKey(fieldIndex))
-                return 0;
-
-            return updates[fieldIndex].FloatValue;
+            return 0;
         }
 
         public Dictionary<int, UpdateField> GetCachedObjectFieldsLegacy(WowGuid128 guid)
         {
-            Dictionary<int, UpdateField> dict;
-            ObjectCacheMutex.WaitOne();
-            if (ObjectCacheLegacy.TryGetValue(guid, out dict))
+            lock (ObjectCacheLock)
             {
-                ObjectCacheMutex.ReleaseMutex();
-                return dict;
+                if (ObjectCacheLegacy.TryGetValue(guid, out var dict))
+                    return dict;
             }
-            ObjectCacheMutex.ReleaseMutex();
             return null;
         }
 
         public UpdateFieldsArray GetCachedObjectFieldsModern(WowGuid128 guid)
         {
-            UpdateFieldsArray array;
-            ObjectCacheMutex.WaitOne();
-            if (ObjectCacheModern.TryGetValue(guid, out array))
+            lock (ObjectCacheLock)
             {
-                ObjectCacheMutex.ReleaseMutex();
-                return array;
+                if (ObjectCacheModern.TryGetValue(guid, out var array))
+                    return array;
             }
-            ObjectCacheMutex.ReleaseMutex();
             return null;
         }
     }
@@ -784,11 +775,13 @@ namespace HermesProxy
         public BNetServer.Networking.GameAccountInfo GameAccountInfo;
         public string Username;
         public string LoginTicket;
+        public long LoginTicketExpiry;
         public byte[] SessionKey;
         public string Locale;
         public string OS;
         public uint Build;
         public GameSessionData GameState;
+        public volatile bool IsChangingRealm;
         
         public RealmId RealmId;
         public RealmManager RealmManager = new();
@@ -803,8 +796,9 @@ namespace HermesProxy
         public WorldClient WorldClient;
         public SniffFile ModernSniff;
 
-        public Dictionary<string, WowGuid128> GuildsByName = new();
-        public Dictionary<uint, List<string>> GuildRanks = new();
+        public ConcurrentDictionary<string, WowGuid128> GuildsByName = new();
+        public ConcurrentDictionary<uint, List<string>> GuildRanks = new();
+        private readonly object _disconnectLock = new();
 
         public GlobalSessionData()
         {
@@ -813,18 +807,18 @@ namespace HermesProxy
         
         public void StoreGuildRankNames(uint guildId, List<string> ranks)
         {
-            if (GuildRanks.ContainsKey(guildId))
-                GuildRanks[guildId] = ranks;
-            else
-                GuildRanks.Add(guildId, ranks);
+            if (ranks == null)
+                return;
+
+            GuildRanks[guildId] = ranks;
         }
         public uint GetGuildRankIdByName(uint guildId, string name)
         {
-            if (GuildRanks.ContainsKey(guildId))
+            if (GuildRanks.TryGetValue(guildId, out var ranks) && ranks != null)
             {
-                for (int i = 0; i < GuildRanks[guildId].Count; i++)
+                for (int i = 0; i < ranks.Count; i++)
                 {
-                    if (GuildRanks[guildId][i] == name)
+                    if (ranks[i] == name)
                         return (uint)i;
                 }
             }
@@ -832,31 +826,29 @@ namespace HermesProxy
         }
         public string GetGuildRankNameById(uint guildId, byte rankId)
         {
-            if (GuildRanks.ContainsKey(guildId))
-                return GuildRanks[guildId][rankId];
+            if (GuildRanks.TryGetValue(guildId, out var ranks) && ranks != null && rankId < ranks.Count)
+                return ranks[rankId];
 
             return $"Rank {rankId}";
         }
         public void StoreGuildGuidAndName(WowGuid128 guid, string name)
         {
-            if (GuildsByName.ContainsKey(name))
-                GuildsByName[name] = guid;
-            else
-                GuildsByName.Add(name, guid);
+            if (name == null)
+                return;
+
+            GuildsByName[name] = guid;
         }
         public WowGuid128 GetGuildGuid(string name)
         {
-            if (GuildsByName.ContainsKey(name))
-                return GuildsByName[name];
+            if (name == null)
+                return WowGuid128.Empty;
 
-            WowGuid128 guid = WowGuid128.Create(HighGuidType703.Guild, (ulong)(GuildsByName.Count + 1));
-            GuildsByName.Add(name, guid);
-            return guid;
+            return GuildsByName.GetOrAdd(name, _ => WowGuid128.Create(HighGuidType703.Guild, (ulong)(GuildsByName.Count + 1)));
         }
 
         public WowGuid128 GetGameAccountGuidForPlayer(WowGuid128 playerGuid)
         {
-            if (GameState.OwnCharacters.Any(own => own.CharacterGuid == playerGuid))
+            if (GameAccountInfo != null && GameState.OwnCharacters.Any(own => own.CharacterGuid == playerGuid))
                 return WowGuid128.Create(HighGuidType703.WowAccount, GameAccountInfo.Id);
             else
                 return WowGuid128.Create(HighGuidType703.WowAccount, playerGuid.GetCounter());
@@ -864,41 +856,64 @@ namespace HermesProxy
 
         public WowGuid128 GetBnetAccountGuidForPlayer(WowGuid128 playerGuid)
         {
-            if (GameState.OwnCharacters.Any(own => own.CharacterGuid == playerGuid))
+            if (AccountInfo != null && GameState.OwnCharacters.Any(own => own.CharacterGuid == playerGuid))
                 return WowGuid128.Create(HighGuidType703.BNetAccount, AccountInfo.Id);
             else
                 return WowGuid128.Create(HighGuidType703.BNetAccount, playerGuid.GetCounter());
         }
 
-        public void OnDisconnect()
+        public void OnRealmSwitchDisconnect()
         {
-            if (ModernSniff != null)
+            SniffFile sniff;
+            WorldClient worldClient;
+            WorldSocket instanceSocket;
+
+            lock (_disconnectLock)
             {
-                ModernSniff.CloseFile();
+                sniff = ModernSniff;
                 ModernSniff = null;
-            }
-            if (AuthClient != null)
-            {
-                AuthClient.Disconnect();
-                AuthClient = null;
-            }
-            if (WorldClient != null)
-            {
-                WorldClient.Disconnect();
+                worldClient = WorldClient;
                 WorldClient = null;
-            }
-            if (RealmSocket != null)
-            {
-                RealmSocket.CloseSocket();
-                RealmSocket = null;
-            }
-            if (InstanceSocket != null)
-            {
-                InstanceSocket.CloseSocket();
+                instanceSocket = InstanceSocket;
                 InstanceSocket = null;
+                GameState = GameSessionData.CreateNewGameSessionData(this);
             }
 
-            GameState = GameSessionData.CreateNewGameSessionData(this);
+            sniff?.CloseFile();
+            worldClient?.Disconnect();
+            instanceSocket?.CloseSocket();
+        }
+
+        public void OnDisconnect()
+        {
+            SniffFile sniff;
+            AuthClient authClient;
+            WorldClient worldClient;
+            WorldSocket realmSocket;
+            WorldSocket instanceSocket;
+
+            lock (_disconnectLock)
+            {
+                IsChangingRealm = false;
+                sniff = ModernSniff;
+                ModernSniff = null;
+                authClient = AuthClient;
+                AuthClient = null;
+                worldClient = WorldClient;
+                WorldClient = null;
+                realmSocket = RealmSocket;
+                RealmSocket = null;
+                instanceSocket = InstanceSocket;
+                InstanceSocket = null;
+                GameState = GameSessionData.CreateNewGameSessionData(this);
+            }
+
+            BnetSessionTicketStorage.RemoveSession(this);
+            sniff?.CloseFile();
+            authClient?.Disconnect();
+            worldClient?.Disconnect();
+            realmSocket?.CloseSocket();
+            instanceSocket?.CloseSocket();
         }
 
         public void SendHermesTextMessage(string message, bool isError = false)

@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -7,6 +8,7 @@ using System.Net;
 using System.Net.Sockets;
 using HermesProxy.Enums;
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 using Framework.Constants;
 using Framework.Cryptography;
@@ -14,11 +16,16 @@ using Framework;
 using Framework.IO;
 using Framework.Logging;
 using Framework.Networking;
+using HashAlgorithm = Framework.Cryptography.HashAlgorithm;
 
 namespace HermesProxy.Auth
 {
     public partial class AuthClient
     {
+        private static readonly TimeSpan AuthTimeout = TimeSpan.FromSeconds(15);
+        private static readonly TimeSpan RealmListTimeout = TimeSpan.FromSeconds(10);
+        private const int MaxAuthRecvBufferSize = 256 * 1024;
+
         // For ez debugging: Call this function wherever you want
         private static readonly Action<ByteBuffer> _debugTraceBreakpointHandler = (b) =>
         {
@@ -29,12 +36,14 @@ namespace HermesProxy.Auth
 
         GlobalSessionData _globalSession;
         Socket _clientSocket;
+        readonly List<byte> _recvBuffer = new();
+        readonly object _recvLock = new();
         TaskCompletionSource<AuthResult> _response;
         TaskCompletionSource _hasRealmlist;
-        bool _realmlistRequestIsPending;
+        volatile bool _realmlistRequestIsPending;
         byte[] _passwordHash;
-        BigInteger _key;
-        byte[] _m2; 
+        byte[] _sessionKey = Array.Empty<byte>();
+        byte[] _m2;
         string _username;
         string _locale;
 
@@ -48,102 +57,168 @@ namespace HermesProxy.Auth
             return _globalSession;
         }
 
+        internal static byte[] ToFixedLittleEndian(BigInteger value, int size)
+        {
+            byte[] raw = value.ToByteArray(isUnsigned: true, isBigEndian: false);
+            if (raw.Length == size)
+                return raw;
+
+            byte[] padded = new byte[size];
+            int copyLen = Math.Min(raw.Length, size);
+            Buffer.BlockCopy(raw, 0, padded, 0, copyLen);
+            return padded;
+        }
+
         public AuthResult ConnectToAuthServer(string username, string password, string locale)
         {
+            if (string.IsNullOrEmpty(username) || username.Length > 255)
+                return AuthResult.FAIL_UNKNOWN_ACCOUNT;
+
+            Disconnect();
+
             _username = username;
             _locale = locale;
 
-            _response = new ();
-            _hasRealmlist = new();
+            _response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _hasRealmlist = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _realmlistRequestIsPending = false;
+            lock (_recvLock)
+                _recvBuffer.Clear();
 
             string authstring = $"{_username}:{password}";
-            _passwordHash = HashAlgorithm.SHA1.Hash(Encoding.ASCII.GetBytes(authstring.ToUpper()));
+            _passwordHash = HashAlgorithm.SHA1.Hash(Encoding.ASCII.GetBytes(authstring.ToUpperInvariant()));
 
             try
             {
-                var serverIpAddress = NetworkUtils.ResolveOrDirectIPv4(Settings.ServerAddress); 
+                var serverIpAddress = NetworkUtils.ResolveOrDirectIPv4(Settings.ServerAddress);
                 Log.PrintNet(LogType.Network, LogNetDir.P2S, $"Connecting to auth server... (realmlist addr: {Settings.ServerAddress}:{Settings.ServerPort}) (resolved as: {serverIpAddress}:{Settings.ServerPort})");
                 _clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                // Connect to the specified host.
                 var endPoint = new IPEndPoint(serverIpAddress, Settings.ServerPort);
                 _clientSocket.BeginConnect(endPoint, ConnectCallback, null);
             }
             catch (Exception ex)
             {
                 Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Socket Error: {ex.Message}");
-                _response.SetResult(AuthResult.FAIL_INTERNAL_ERROR);
+                _response.TrySetResult(AuthResult.FAIL_INTERNAL_ERROR);
             }
 
-            _response.Task.Wait();
+            if (!_response.Task.Wait(AuthTimeout))
+            {
+                Log.PrintNet(LogType.Error, LogNetDir.P2S, "Timed out waiting for auth server response.");
+                _response.TrySetResult(AuthResult.FAIL_INTERNAL_ERROR);
+                Disconnect();
+            }
 
             return _response.Task.Result;
         }
 
         public AuthResult Reconnect()
         {
-            _response = new ();
-            _hasRealmlist = new();
+            if (string.IsNullOrEmpty(_username) || _username.Length > 255)
+                return AuthResult.FAIL_INTERNAL_ERROR;
+
+            Disconnect();
+
+            _response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _hasRealmlist = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _realmlistRequestIsPending = false;
+            lock (_recvLock)
+                _recvBuffer.Clear();
 
             try
             {
-                var serverIpAddress = NetworkUtils.ResolveOrDirectIPv4(Settings.ServerAddress); 
+                var serverIpAddress = NetworkUtils.ResolveOrDirectIPv4(Settings.ServerAddress);
                 Log.PrintNet(LogType.Network, LogNetDir.P2S, $"Reconnecting to auth server... (realmlist addr: {Settings.ServerAddress}:{Settings.ServerPort}) (resolved as: {serverIpAddress}:{Settings.ServerPort})");
                 _clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                // Connect to the specified host.
                 var endPoint = new IPEndPoint(serverIpAddress, Settings.ServerPort);
                 _clientSocket.BeginConnect(endPoint, ConnectCallback, null);
             }
             catch (Exception ex)
             {
                 Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Socket Error: {ex.Message}");
-                _response.SetResult(AuthResult.FAIL_INTERNAL_ERROR);
+                _response.TrySetResult(AuthResult.FAIL_INTERNAL_ERROR);
             }
 
-            _response.Task.Wait();
+            if (!_response.Task.Wait(AuthTimeout))
+            {
+                Log.PrintNet(LogType.Error, LogNetDir.P2S, "Timed out waiting for auth server reconnect.");
+                _response.TrySetResult(AuthResult.FAIL_INTERNAL_ERROR);
+                Disconnect();
+            }
 
             return _response.Task.Result;
         }
 
         private void SetAuthResponse(AuthResult response)
         {
-            _response.TrySetResult(response);
+            _response?.TrySetResult(response);
         }
-        
+
+        private void FailPendingWaits()
+        {
+            SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+            _realmlistRequestIsPending = false;
+            _hasRealmlist?.TrySetResult();
+        }
+
         public void Disconnect()
         {
-            if (!IsConnected())
-                return;
+            var sock = _clientSocket;
+            _clientSocket = null;
+            if (sock != null)
+            {
+                try
+                {
+                    if (sock.Connected)
+                        sock.Shutdown(SocketShutdown.Both);
+                }
+                catch { }
+                try
+                {
+                    sock.Close();
+                }
+                catch { }
+                try
+                {
+                    sock.Dispose();
+                }
+                catch { }
+            }
 
-            _clientSocket.Shutdown(SocketShutdown.Both);
-            _clientSocket.Disconnect(false);
+            FailPendingWaits();
         }
 
         public bool IsConnected()
         {
-            return _clientSocket != null && _clientSocket.Connected;
+            var sock = _clientSocket;
+            return sock != null && sock.Connected;
         }
 
         public byte[] GetSessionKey()
         {
-            return _key.ToCleanByteArray();
+            return _sessionKey;
         }
 
         private void ConnectCallback(IAsyncResult AR)
         {
             try
             {
-                _clientSocket.EndConnect(AR);
-                _clientSocket.ReceiveBufferSize = 65535;
-                byte[] buffer = new byte[_clientSocket.ReceiveBufferSize];
-                _clientSocket.BeginReceive(buffer, 0, buffer.Length, SocketFlags.None, ReceiveCallback, buffer);
+                var sock = _clientSocket;
+                if (sock == null)
+                {
+                    FailPendingWaits();
+                    return;
+                }
+                sock.EndConnect(AR);
+                sock.ReceiveBufferSize = 65535;
+                byte[] buffer = new byte[sock.ReceiveBufferSize];
+                sock.BeginReceive(buffer, 0, buffer.Length, SocketFlags.None, ReceiveCallback, buffer);
                 SendLogonChallenge(false);
             }
             catch (Exception ex)
             {
                 Log.Print(LogType.Error, $"Connect Error: {ex.Message}");
-                SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                FailPendingWaits();
             }
         }
 
@@ -151,16 +226,22 @@ namespace HermesProxy.Auth
         {
             try
             {
-                _clientSocket.EndConnect(AR);
-                _clientSocket.ReceiveBufferSize = 65535;
-                byte[] buffer = new byte[_clientSocket.ReceiveBufferSize];
-                _clientSocket.BeginReceive(buffer, 0, buffer.Length, SocketFlags.None, ReceiveCallback, buffer);
+                var sock = _clientSocket;
+                if (sock == null)
+                {
+                    FailPendingWaits();
+                    return;
+                }
+                sock.EndConnect(AR);
+                sock.ReceiveBufferSize = 65535;
+                byte[] buffer = new byte[sock.ReceiveBufferSize];
+                sock.BeginReceive(buffer, 0, buffer.Length, SocketFlags.None, ReceiveCallback, buffer);
                 SendLogonChallenge(true);
             }
             catch (Exception ex)
             {
                 Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Connect Error: {ex.Message}");
-                SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                FailPendingWaits();
             }
         }
 
@@ -168,44 +249,163 @@ namespace HermesProxy.Auth
         {
             try
             {
-                int received = _clientSocket.EndReceive(AR);
+                var sock = _clientSocket;
+                if (sock == null)
+                    return;
+
+                int received = sock.EndReceive(AR);
 
                 if (received == 0)
                 {
-                    SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
-
                     Log.PrintNet(LogType.Error, LogNetDir.S2P, "Socket Closed By Server");
+                    FailPendingWaits();
                     return;
                 }
 
                 byte[] oldBuffer = (byte[])AR.AsyncState;
+                ProcessIncomingBytes(oldBuffer, received);
 
-                HandlePacket(oldBuffer, received);
+                if (!IsConnected())
+                    return;
 
-                byte[] newBuffer = new byte[_clientSocket.ReceiveBufferSize];
-
-                // Start receiving data again.
-                _clientSocket.BeginReceive(newBuffer, 0, newBuffer.Length, SocketFlags.None, ReceiveCallback, newBuffer);
-
-
+                byte[] newBuffer = new byte[sock.ReceiveBufferSize];
+                sock.BeginReceive(newBuffer, 0, newBuffer.Length, SocketFlags.None, ReceiveCallback, newBuffer);
             }
             catch (Exception ex)
             {
                 Log.Print(LogType.Error, $"Packet Read Error: {ex.Message}");
-                SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                FailPendingWaits();
             }
+        }
+
+        internal void ProcessIncomingBytes(byte[] data, int received)
+        {
+            lock (_recvLock)
+            {
+                if (_recvBuffer.Count + received > MaxAuthRecvBufferSize)
+                {
+                    Log.PrintNet(LogType.Error, LogNetDir.S2P, "AuthClient receive buffer exceeded limit, disconnecting.");
+                    Disconnect();
+                    return;
+                }
+
+                _recvBuffer.AddRange(new ArraySegment<byte>(data, 0, received));
+
+                while (TryExtractAuthFrame(_recvBuffer, out byte[] frame))
+                {
+                    HandlePacket(frame, frame.Length);
+                }
+            }
+        }
+
+        internal static bool TryExtractAuthFrame(List<byte> buffer, out byte[] frame)
+        {
+            frame = null;
+            if (buffer.Count == 0)
+                return false;
+
+            AuthCommand opcode = (AuthCommand)buffer[0];
+            int expectedLength;
+
+            switch (opcode)
+            {
+                case AuthCommand.LOGON_CHALLENGE:
+                {
+                    if (buffer.Count < 3)
+                        return false;
+                    AuthResult err = (AuthResult)buffer[2];
+                    if (err != AuthResult.SUCCESS)
+                    {
+                        expectedLength = 3;
+                    }
+                    else
+                    {
+                        // 1(op) + 1(unk) + 1(err) + 32(B) + 1(gLen)
+                        int pos = 3 + 32;
+                        if (buffer.Count < pos + 1)
+                            return false;
+                        int gLen = buffer[pos++];
+                        pos += gLen;
+                        if (buffer.Count < pos + 1)
+                            return false;
+                        int nLen = buffer[pos++];
+                        pos += nLen + 32 + 16; // N + salt + versionChallenge
+                        if (buffer.Count < pos + 1)
+                            return false;
+                        byte secFlags = buffer[pos++];
+                        if ((secFlags & 0x01) != 0) pos += 20; // PIN (4 + 16)
+                        if ((secFlags & 0x02) != 0) pos += 12; // Matrix
+                        if ((secFlags & 0x04) != 0) pos += 1;  // Security token
+                        expectedLength = pos;
+                    }
+                    break;
+                }
+                case AuthCommand.LOGON_PROOF:
+                {
+                    if (buffer.Count < 2)
+                        return false;
+                    AuthResult err = (AuthResult)buffer[1];
+                    if (err != AuthResult.SUCCESS)
+                    {
+                        expectedLength = Settings.ServerBuild < ClientVersionBuild.V2_0_3_6299 ? 2 : Math.Min(buffer.Count, 4);
+                        if (Settings.ServerBuild >= ClientVersionBuild.V2_0_3_6299 && buffer.Count < 2)
+                            return false;
+                    }
+                    else
+                    {
+                        int extra = Settings.ServerBuild < ClientVersionBuild.V2_0_3_6299 ? 4
+                            : (Settings.ServerBuild < ClientVersionBuild.V2_4_0_8089 ? 6 : 10);
+                        expectedLength = 2 + 20 + extra;
+                    }
+                    break;
+                }
+                case AuthCommand.RECONNECT_CHALLENGE:
+                {
+                    if (buffer.Count < 2)
+                        return false;
+                    expectedLength = buffer[1] == 0 ? 34 : 2;
+                    break;
+                }
+                case AuthCommand.RECONNECT_PROOF:
+                {
+                    if (buffer.Count < 2)
+                        return false;
+                    expectedLength = Settings.ServerBuild < ClientVersionBuild.V2_0_3_6299 ? 2 : (buffer.Count >= 4 ? 4 : 2);
+                    break;
+                }
+                case AuthCommand.REALM_LIST:
+                {
+                    if (buffer.Count < 3)
+                        return false;
+                    ushort bodyLen = (ushort)(buffer[1] | (buffer[2] << 8));
+                    expectedLength = 3 + bodyLen;
+                    break;
+                }
+                default:
+                    // Unknown opcode: consume entire buffer so HandlePacket logs and fails cleanly.
+                    expectedLength = buffer.Count;
+                    break;
+            }
+
+            if (buffer.Count < expectedLength)
+                return false;
+
+            frame = new byte[expectedLength];
+            buffer.CopyTo(0, frame, 0, expectedLength);
+            buffer.RemoveRange(0, expectedLength);
+            return true;
         }
 
         private void SendCallback(IAsyncResult AR)
         {
             try
             {
-                _clientSocket.EndSend(AR);
+                _clientSocket?.EndSend(AR);
             }
             catch (Exception ex)
             {
                 Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Packet Send Error: {ex.Message}");
-                SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                FailPendingWaits();
             }
         }
 
@@ -214,18 +414,26 @@ namespace HermesProxy.Auth
         {
             try
             {
-                _clientSocket.BeginSend(packet.GetData(), 0, (int)packet.GetSize(), SocketFlags.None, SendCallback, null);
+                var sock = _clientSocket;
+                if (sock == null || !sock.Connected)
+                {
+                    FailPendingWaits();
+                    return;
+                }
+
+                byte[] data = packet.GetData();
+                sock.BeginSend(data, 0, data.Length, SocketFlags.None, SendCallback, null);
             }
             catch (Exception ex)
             {
                 Log.PrintNet(LogType.Error, LogNetDir.P2S, $"Packet Write Error: {ex.Message}");
-                SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                FailPendingWaits();
             }
         }
 
         private void HandlePacket(byte[] buffer, int size)
         {
-            ByteBuffer packet = new ByteBuffer(buffer);
+            using ByteBuffer packet = new ByteBuffer(buffer);
             AuthCommand opcode = (AuthCommand)packet.ReadUInt8();
             Log.PrintNet(LogType.Debug, LogNetDir.S2P, $"Received opcode {opcode} size {size}.");
 
@@ -248,17 +456,24 @@ namespace HermesProxy.Auth
                     break;
                 default:
                     Log.PrintNet(LogType.Error, LogNetDir.S2P, $"No handler for opcode {opcode}!");
-                    SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                    FailPendingWaits();
                     break;
             }
         }
 
         private void SendLogonChallenge(bool reconnect)
         {
-            ByteBuffer buffer = new ByteBuffer();
+            byte[] usernameBytes = Encoding.ASCII.GetBytes(_username);
+            if (usernameBytes.Length > byte.MaxValue)
+            {
+                SetAuthResponse(AuthResult.FAIL_UNKNOWN_ACCOUNT);
+                return;
+            }
+
+            using ByteBuffer buffer = new ByteBuffer();
             buffer.WriteUInt8((byte)(reconnect ? AuthCommand.RECONNECT_CHALLENGE : AuthCommand.LOGON_CHALLENGE));
             buffer.WriteUInt8((byte)(LegacyVersion.ExpansionVersion > 1 ? 8 : 3));
-            buffer.WriteUInt16((UInt16)(_username.Length + 30));
+            buffer.WriteUInt16((ushort)(usernameBytes.Length + 30));
             buffer.WriteBytes(Encoding.ASCII.GetBytes("WoW"));
             buffer.WriteUInt8(0);
             buffer.WriteUInt8(LegacyVersion.ExpansionVersion);
@@ -272,8 +487,8 @@ namespace HermesProxy.Auth
             buffer.WriteBytes(Encoding.ASCII.GetBytes(_locale.Reverse()));
             buffer.WriteUInt32(0x3C); // timezone_bias
             buffer.WriteUInt32(0x01_00_00_7F); // IP (127.0.0.1)
-            buffer.WriteUInt8((byte)_username.Length);
-            buffer.WriteBytes(Encoding.ASCII.GetBytes(_username));
+            buffer.WriteUInt8((byte)usernameBytes.Length);
+            buffer.WriteBytes(usernameBytes);
             SendPacket(buffer);
         }
 
@@ -290,83 +505,61 @@ namespace HermesProxy.Auth
 
             byte[] challenge_B = packet.ReadBytes(32);
             byte challenge_gLen = packet.ReadUInt8();
-            byte[] challenge_g = packet.ReadBytes(1);
+            byte[] challenge_g = packet.ReadBytes(challenge_gLen);
             byte challenge_nLen = packet.ReadUInt8();
-            byte[] challenge_N = packet.ReadBytes(32);
+            byte[] challenge_N = packet.ReadBytes(challenge_nLen);
             byte[] challenge_salt = packet.ReadBytes(32);
             byte[] challenge_version = packet.ReadBytes(16);
             byte challenge_securityFlags = packet.ReadUInt8();
 
-            //Console.WriteLine("Received logon challenge");
+            if (challenge_gLen == 0 || challenge_nLen == 0)
+            {
+                SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                return;
+            }
 
-            BigInteger N, A, B, a, u, x, S, salt, versionChallenge, g, k;
+            BigInteger N, A, B, a, u, x, S, g, k;
             k = new BigInteger(3);
 
-            #region Receive and initialize
-
-            B = challenge_B.ToBigInteger();            // server public key
+            B = challenge_B.ToBigInteger();
             g = challenge_g.ToBigInteger();
-            N = challenge_N.ToBigInteger();            // modulus
-            salt = challenge_salt.ToBigInteger();
-            versionChallenge = challenge_version.ToBigInteger();
+            N = challenge_N.ToBigInteger();
 
-            //Console.WriteLine("---====== Received from server: ======---");
-            //Console.WriteLine($"B={B.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"N={N.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"salt={challenge_salt.ToHexString()}");
-            //Console.WriteLine($"versionChallenge={challenge_version.ToHexString()}");
-            #endregion
-
-            #region Hash password
+            if (N <= 1 || B % N == 0)
+            {
+                Log.Print(LogType.Error, "AuthClient: Invalid SRP6 parameters (N <= 1 or B == 0 mod N).");
+                SetAuthResponse(AuthResult.FAIL_INTERNAL_ERROR);
+                return;
+            }
 
             x = HashAlgorithm.SHA1.Hash(challenge_salt, _passwordHash).ToBigInteger();
 
-            //Console.WriteLine("---====== shared password hash ======---");
-            //Console.WriteLine($"g={g.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"x={x.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"N={N.ToCleanByteArray().ToHexString()}");
-
-            #endregion
-
-            #region Create random key pair
-
-            var rand = System.Security.Cryptography.RandomNumberGenerator.Create();
-
+            byte[] randBytes = new byte[19];
             do
             {
-                byte[] randBytes = new byte[19];
-                rand.GetBytes(randBytes);
+                RandomNumberGenerator.Fill(randBytes);
                 a = randBytes.ToBigInteger();
-
                 A = g.ModPow(a, N);
-            } while (A.ModPow(1, N) == 0);
+            } while (A % N == 0);
 
-            //Console.WriteLine("---====== Send data to server: ======---");
-            //Console.WriteLine($"A={A.ToCleanByteArray().ToHexString()}");
+            byte[] aBytes = ToFixedLittleEndian(A, 32);
 
-            #endregion
-
-            #region Compute session key
-
-            u = HashAlgorithm.SHA1.Hash(A.ToCleanByteArray(), B.ToCleanByteArray()).ToBigInteger();
+            u = HashAlgorithm.SHA1.Hash(aBytes, challenge_B).ToBigInteger();
 
             // compute session key
-            S = ((B + k * (N - g.ModPow(x, N))) % N).ModPow(a + (u * x), N);
-            byte[] keyHash;
-            byte[] sData = S.ToCleanByteArray();
-            if (sData.Length < 32)
-            {
-                var tmpBuffer = new byte[32];
-                Buffer.BlockCopy(sData, 0, tmpBuffer, 32 - sData.Length, sData.Length);
-                sData = tmpBuffer;
-            }
+            BigInteger baseS = (B + k * (N - g.ModPow(x, N))) % N;
+            if (baseS < 0)
+                baseS += N;
+            S = baseS.ModPow(a + (u * x), N);
+
+            byte[] sData = ToFixedLittleEndian(S, 32);
             byte[] keyData = new byte[40];
             byte[] temp = new byte[16];
 
             // take every even indices byte, hash, store in even indices
             for (int i = 0; i < 16; ++i)
                 temp[i] = sData[i * 2];
-            keyHash = HashAlgorithm.SHA1.Hash(temp);
+            byte[] keyHash = HashAlgorithm.SHA1.Hash(temp);
             for (int i = 0; i < 20; ++i)
                 keyData[i * 2] = keyHash[i];
 
@@ -377,66 +570,39 @@ namespace HermesProxy.Auth
             for (int i = 0; i < 20; ++i)
                 keyData[i * 2 + 1] = keyHash[i];
 
-            _key = keyData.ToBigInteger();
-
-            //Console.WriteLine("---====== Compute session key ======---");
-            //Console.WriteLine($"u={u.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"S={S.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"K={_key.ToCleanByteArray().ToHexString()}");
-
-            #endregion
-
-            #region Generate crypto proof
+            _sessionKey = keyData;
 
             // XOR the hashes of N and g together
             byte[] gNHash = new byte[20];
-
-            byte[] nHash = HashAlgorithm.SHA1.Hash(N.ToCleanByteArray());
+            byte[] nHash = HashAlgorithm.SHA1.Hash(challenge_N);
             for (int i = 0; i < 20; ++i)
                 gNHash[i] = nHash[i];
-            //Console.WriteLine($"nHash={nHash.ToHexString()}");
 
-            byte[] gHash = HashAlgorithm.SHA1.Hash(g.ToCleanByteArray());
+            byte[] gHash = HashAlgorithm.SHA1.Hash(challenge_g);
             for (int i = 0; i < 20; ++i)
                 gNHash[i] ^= gHash[i];
-            //Console.WriteLine($"gHash={gHash.ToHexString()}");
 
-            // hash username
-            byte[] userHash = HashAlgorithm.SHA1.Hash(Encoding.ASCII.GetBytes(_username.ToUpper()));
+            byte[] userHash = HashAlgorithm.SHA1.Hash(Encoding.ASCII.GetBytes(_username.ToUpperInvariant()));
 
-            // our proof
             byte[] m1Hash = HashAlgorithm.SHA1.Hash
             (
                 gNHash,
                 userHash,
                 challenge_salt,
-                A.ToCleanByteArray(),
-                B.ToCleanByteArray(),
-                _key.ToCleanByteArray()
+                aBytes,
+                challenge_B,
+                _sessionKey
             );
 
-            //Console.WriteLine("---====== Client proof: ======---");
-            //Console.WriteLine($"gNHash={gNHash.ToHexString()}");
-            //Console.WriteLine($"userHash={userHash.ToHexString()}");
-            //Console.WriteLine($"salt={challenge_salt.ToHexString()}");
-            //Console.WriteLine($"A={A.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"B={B.ToCleanByteArray().ToHexString()}");
-            //Console.WriteLine($"key={_key.ToCleanByteArray().ToHexString()}");
-
-            //Console.WriteLine("---====== Send proof to server: ======---");
-            //Console.WriteLine($"M={m1Hash.ToHexString()}");
-
             // expected proof for server
-            _m2 = HashAlgorithm.SHA1.Hash(A.ToCleanByteArray(), m1Hash, keyData);
+            _m2 = HashAlgorithm.SHA1.Hash(aBytes, m1Hash, _sessionKey);
 
-            #endregion
-
-            SendLogonProof(A.ToCleanByteArray(), m1Hash, new byte[20]);
+            SendLogonProof(aBytes, m1Hash, new byte[20]);
         }
 
         private void SendLogonProof(byte[] A, byte[] M1, byte[] crc)
         {
-            ByteBuffer buffer = new ByteBuffer();
+            using ByteBuffer buffer = new ByteBuffer();
             buffer.WriteUInt8((byte)AuthCommand.LOGON_PROOF);
             buffer.WriteBytes(A);
             buffer.WriteBytes(M1);
@@ -480,10 +646,8 @@ namespace HermesProxy.Auth
                 loginFlags = packet.ReadUInt16();
             }
 
-            bool equal = _m2 != null && _m2.Length == 20;
-            for (int i = 0; equal && i < _m2.Length; ++i)
-                if (!(equal = _m2[i] == M2[i]))
-                    break;
+            bool equal = _m2 != null && _m2.Length == 20 && M2.Length == 20 &&
+                         CryptographicOperations.FixedTimeEquals(_m2, M2);
 
             if (!equal)
             {
@@ -499,13 +663,18 @@ namespace HermesProxy.Auth
 
         public void HandleReconnectChallenge(ByteBuffer packet)
         {
-            packet.ReadUInt8(); // always 0
+            byte error = packet.ReadUInt8();
+            if (error != 0)
+            {
+                SetAuthResponse((AuthResult)error);
+                return;
+            }
+
             byte[] reconnectProof = packet.ReadBytes(16);
             packet.ReadBytes(16); // version challenge
 
-            var rand = System.Security.Cryptography.RandomNumberGenerator.Create();
             byte[] R1 = new byte[16];
-            rand.GetBytes(R1);
+            RandomNumberGenerator.Fill(R1);
             byte[] R2 = HashAlgorithm.SHA1.Hash(Encoding.ASCII.GetBytes(_username), R1, reconnectProof, GetSessionKey());
             byte[] R3 = HashAlgorithm.SHA1.Hash(R1, new byte[20]); // version challenge not actually used on reconnect
 
@@ -514,7 +683,7 @@ namespace HermesProxy.Auth
 
         private void SendReconnectProof(byte[] R1, byte[] R2, byte[] R3)
         {
-            ByteBuffer buffer = new ByteBuffer();
+            using ByteBuffer buffer = new ByteBuffer();
             buffer.WriteUInt8((byte)AuthCommand.RECONNECT_PROOF);
             buffer.WriteBytes(R1); // size 16
             buffer.WriteBytes(R2); // size 20
@@ -539,7 +708,8 @@ namespace HermesProxy.Auth
         public void SendRealmListUpdateRequest()
         {
             Log.Print(LogType.Server, $"Requesting RealmList update for {_username}");
-            ByteBuffer buffer = new ByteBuffer();
+            _hasRealmlist = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            using ByteBuffer buffer = new ByteBuffer();
             buffer.WriteUInt8((byte)AuthCommand.REALM_LIST);
             for (int i = 0; i < 4; i++)
                 buffer.WriteUInt8(0);
@@ -583,9 +753,21 @@ namespace HermesProxy.Auth
                 realmInfo.Flags = (RealmFlags)packet.ReadUInt8();
                 realmInfo.Name = packet.ReadCString();
                 string addressAndPort = packet.ReadCString();
-                string[] strArr = addressAndPort.Split(':');
-                realmInfo.Address = strArr[0].Trim();
-                realmInfo.Port = UInt16.Parse(strArr[1]);
+                int lastColon = addressAndPort.LastIndexOf(':');
+                ushort parsedPort = 0;
+                bool validEndpoint = lastColon > 0 && lastColon < addressAndPort.Length - 1 &&
+                                     ushort.TryParse(addressAndPort.Substring(lastColon + 1).Trim(), out parsedPort);
+                if (validEndpoint)
+                {
+                    realmInfo.Address = addressAndPort.Substring(0, lastColon).Trim().Trim('[', ']');
+                    realmInfo.Port = parsedPort;
+                }
+                else
+                {
+                    Log.Print(LogType.Warn, $"Skipping realm '{realmInfo.Name}' with invalid address '{addressAndPort}'.");
+                    realmInfo.Address = string.Empty;
+                    realmInfo.Port = 0;
+                }
                 realmInfo.Population = packet.ReadFloat();
                 realmInfo.CharacterCount = packet.ReadUInt8();
                 realmInfo.Timezone = packet.ReadUInt8();
@@ -598,18 +780,28 @@ namespace HermesProxy.Auth
                     realmInfo.VersonBugfix = packet.ReadUInt8();
                     realmInfo.Build = packet.ReadUInt16();
                 }
-                realmList.Add(realmInfo);
+
+                if (validEndpoint)
+                    realmList.Add(realmInfo);
             }
 
-            GetSession().RealmManager.UpdateRealms(realmList);
-            _hasRealmlist.SetResult();
+            GetSession()?.RealmManager?.UpdateRealms(realmList);
+            _realmlistRequestIsPending = false;
+            _hasRealmlist?.TrySetResult();
         }
 
         public void WaitOrRequestRealmList()
         {
-            if (!_realmlistRequestIsPending || !_hasRealmlist.Task.Wait(TimeSpan.FromSeconds(2)))
+            if (!IsConnected())
+                return;
+
+            var currentTask = _hasRealmlist?.Task;
+            if (!_realmlistRequestIsPending || currentTask == null || !currentTask.Wait(TimeSpan.FromSeconds(2)))
                 SendRealmListUpdateRequest();
-            _hasRealmlist.Task.Wait();
+
+            var waitTask = _hasRealmlist?.Task;
+            if (waitTask != null && !waitTask.Wait(RealmListTimeout))
+                Log.PrintNet(LogType.Warn, LogNetDir.S2P, "Timed out waiting for RealmList response.");
         }
     }
 }

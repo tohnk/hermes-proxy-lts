@@ -97,26 +97,51 @@ namespace BNetServer.Services
 
                 _serviceHolder.ServiceLog(LogType.Debug, $"Client requested service {serviceHash}/m:{methodId}");
 
-                var request = (IMessage)Activator.CreateInstance(handler.RequestType);
-                request.MergeFrom(stream);
-
-                BattlenetRpcErrorCode status;
-                if (handler.ResponseType != null)
+                IMessage request;
+                try
                 {
-                    var response = (IMessage)Activator.CreateInstance(handler.ResponseType);
-                    status = (BattlenetRpcErrorCode)handler.MethodCaller.DynamicInvoke(_serviceHolder, request, response);
-
-                    if (status == BattlenetRpcErrorCode.Ok)
-                        SendResponse(response);
-                    else
-                        SendErrorResponse(status);
+                    request = (IMessage)Activator.CreateInstance(handler.RequestType);
+                    request.MergeFrom(stream);
                 }
-                else
+                catch (Exception ex)
                 {
-                    status = (BattlenetRpcErrorCode)handler.MethodCaller.DynamicInvoke(_serviceHolder, request);
+                    _serviceHolder.ServiceLog(LogType.Warn, $"Failed to decode request for {serviceHash}/m:{methodId}: {ex.Message}");
+                    SendErrorResponse(BattlenetRpcErrorCode.RpcMalformedRequest);
+                    return;
+                }
 
-                    if (status != BattlenetRpcErrorCode.Ok)
-                        SendErrorResponse(status);
+                try
+                {
+                    BattlenetRpcErrorCode status;
+                    if (handler.ResponseType != null)
+                    {
+                        var response = (IMessage)Activator.CreateInstance(handler.ResponseType);
+                        status = (BattlenetRpcErrorCode)handler.MethodCaller.DynamicInvoke(_serviceHolder, request, response);
+
+                        if (status == BattlenetRpcErrorCode.Ok)
+                            SendResponse(response);
+                        else
+                            SendErrorResponse(status);
+                    }
+                    else
+                    {
+                        status = (BattlenetRpcErrorCode)handler.MethodCaller.DynamicInvoke(_serviceHolder, request);
+
+                        if (status != BattlenetRpcErrorCode.Ok)
+                            SendErrorResponse(status);
+                    }
+                }
+                catch (TargetInvocationException ex)
+                {
+                    _serviceHolder.ServiceLog(LogType.Error, $"Exception in RPC handler {serviceHash}/m:{methodId}: {(ex.InnerException ?? ex).Message}");
+                    Log.outException(ex.InnerException ?? ex);
+                    SendErrorResponse(BattlenetRpcErrorCode.RpcServerError);
+                }
+                catch (Exception ex)
+                {
+                    _serviceHolder.ServiceLog(LogType.Error, $"Exception invoking RPC handler {serviceHash}/m:{methodId}: {ex.Message}");
+                    Log.outException(ex);
+                    SendErrorResponse(BattlenetRpcErrorCode.RpcServerError);
                 }
             }
         }
