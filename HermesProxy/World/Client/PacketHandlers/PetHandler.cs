@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -97,7 +97,7 @@ namespace HermesProxy.World.Client
             PetGuids pets = new PetGuids();
             var updateFields = GetSession().GameState.GetCachedObjectFieldsLegacy(GetSession().GameState.CurrentPlayerGuid);
             int UNIT_FIELD_SUMMON = LegacyVersion.GetUpdateField(UnitField.UNIT_FIELD_SUMMON);
-            if (UNIT_FIELD_SUMMON >= 0 && updateFields.ContainsKey(UNIT_FIELD_SUMMON))
+            if (UNIT_FIELD_SUMMON >= 0 && updateFields != null && updateFields.ContainsKey(UNIT_FIELD_SUMMON))
             {
                 WowGuid128 guid = GetGuidValue(updateFields, UnitField.UNIT_FIELD_SUMMON).To128(GetSession().GameState);
                 if (!guid.IsEmpty())
@@ -124,7 +124,7 @@ namespace HermesProxy.World.Client
                     pet.PetFlags = 3;
 
                 CreatureTemplate template = GameData.GetCreatureTemplate(pet.CreatureID);
-                if (template != null)
+                if (template?.Display?.CreatureDisplay != null && template.Display.CreatureDisplay.Count > 0)
                     pet.DisplayID = template.Display.CreatureDisplay[0].CreatureDisplayID;
                 else
                 {

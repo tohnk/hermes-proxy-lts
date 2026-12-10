@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -103,7 +103,12 @@ namespace HermesProxy.World.Server.Packets
 
         public override void Read()
         {
+            const uint MaxQueryPlayerNames = 256;
             uint count = _worldPacket.ReadUInt32();
+            uint maxReadable = (uint)(_worldPacket.GetRemainingBytes() / 2);
+            if (count > MaxQueryPlayerNames || count > maxReadable)
+                throw new System.IO.InvalidDataException($"QueryPlayerNames count {count} exceeds allowed limit.");
+
             for (uint i = 0; i < count; i++)
                 Players.Add(_worldPacket.ReadPackedGuid128());
         }

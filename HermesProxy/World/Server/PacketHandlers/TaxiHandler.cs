@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using HermesProxy.Enums;
 using HermesProxy.World;
 using HermesProxy.World.Enums;
@@ -57,64 +57,77 @@ namespace HermesProxy.World.Server
             }
             GetSession().GameState.IsWaitingForTaxiStart = true;
         }
-        bool TaxiPathExist(uint from, uint to)
+        internal static bool TaxiPathExist(uint from, uint to)
         {
             foreach (var itr in GameData.TaxiPaths)
             {
-                if (itr.Value.From == from && itr.Value.To == to ||
-                    itr.Value.From == to && itr.Value.To == from)
+                if (itr.Value.From == from && itr.Value.To == to)
                     return true;
             }
             return false;
         }
-        bool IsTaxiNodeKnown(uint node, List<byte> usableNodes)
+        internal static bool IsTaxiNodeKnown(uint node, List<byte> usableNodes)
         {
-            byte field = (byte)((node - 1) / 8);
-            uint submask = (uint)1 << (byte)((node - 1) % 8);
+            if (node == 0 || usableNodes == null)
+                return false;
+
+            int field = (int)((node - 1) / 8);
+            if (field < 0 || field >= usableNodes.Count)
+                return false;
+
+            uint submask = 1u << (int)((node - 1) % 8);
             return (usableNodes[field] & submask) == submask;
         }
-        HashSet<uint> GetTaxiPath(uint from, uint to, List<byte> usableNodes)
+        internal static HashSet<uint> GetTaxiPath(uint from, uint to, List<byte> usableNodes)
         {
             // shortest path node list
             HashSet<uint> nodes = new HashSet<uint> { from };
+            int dim0 = GameData.TaxiNodesGraph.GetLength(0);
+            int dim1 = GameData.TaxiNodesGraph.GetLength(1);
+            if (from == 0 || to == 0 || from >= (uint)dim0 || to >= (uint)dim0 || dim0 != dim1)
+                return nodes;
+
             // copy taxi nodes graph and disable unknown nodes
-            int[,] graphCopy = new int[GameData.TaxiNodesGraph.GetLength(0), GameData.TaxiNodesGraph.GetLength(1)];
-            Buffer.BlockCopy(GameData.TaxiNodesGraph, 0, graphCopy, 0, GameData.TaxiNodesGraph.Length * sizeof(uint));
-            for (uint i = 1; i < graphCopy.GetLength(0); i++)
+            int[,] graphCopy = new int[dim0, dim1];
+            Buffer.BlockCopy(GameData.TaxiNodesGraph, 0, graphCopy, 0, GameData.TaxiNodesGraph.Length * sizeof(int));
+            for (uint i = 1; i < (uint)dim0; i++)
             {
                 if (!IsTaxiNodeKnown(i, usableNodes))
                 {
-                    for (uint itr = 0; itr < graphCopy.GetLength(1); itr++)
+                    for (uint itr = 0; itr < (uint)dim1; itr++)
                         graphCopy[i, itr] = 0;
 
-                    for (uint itr = 0; itr < graphCopy.GetLength(0); itr++)
+                    for (uint itr = 0; itr < (uint)dim0; itr++)
                         graphCopy[itr, i] = 0;
                 }
             }
-            int minDist = Dijkstra(graphCopy, (int)from, (int)to, graphCopy.GetLength(0), nodes);
+            Dijkstra(graphCopy, (int)from, (int)to, dim0, nodes);
             return nodes;
         }
-        int MinDistance(int[] dist, bool[] sptSet, int vCnt)
+        static int MinDistance(int[] dist, bool[] sptSet, int vCnt)
         {
             int min = int.MaxValue, min_index = -1;
             for (int v = 0; v < vCnt; v++)
-                if (sptSet[v] == false && dist[v] <= min)
+                if (sptSet[v] == false && dist[v] < min)
                 {
                     min = dist[v];
                     min_index = v;
                 }
             return min_index;
         }
-        void SavePath(int[] parent, int j, HashSet<uint> nodes)
+        static void SavePath(int[] parent, int j, HashSet<uint> nodes)
         {
-            if (parent[j] == -1)
+            if (j < 0 || j >= parent.Length || parent[j] == -1)
                 return;
             SavePath(parent, parent[j], nodes);
             nodes.Add((uint)j);
         }
         // taken from https://www.geeksforgeeks.org/printing-paths-dijkstras-shortest-path-algorithm/
-        int Dijkstra(int[,] graph, int src, int dest, int vCnt, HashSet<uint> nodes)
+        static int Dijkstra(int[,] graph, int src, int dest, int vCnt, HashSet<uint> nodes)
         {
+            if (src < 0 || src >= vCnt || dest < 0 || dest >= vCnt)
+                return int.MaxValue;
+
             int[] dist = new int[vCnt];
             int[] parent = new int[vCnt];
             bool[] sptSet = new bool[vCnt];
@@ -128,12 +141,14 @@ namespace HermesProxy.World.Server
             for (int count = 0; count < vCnt - 1; count++)
             {
                 int u = MinDistance(dist, sptSet, vCnt);
+                if (u < 0)
+                    break;
                 sptSet[u] = true;
 
                 for (int v = 0; v < vCnt; v++)
                 {
-                    if (!sptSet[v] && graph[u, v] != 0 &&
-                         dist[u] != int.MaxValue && dist[u] + graph[u, v] < dist[v])
+                    if (!sptSet[v] && graph[u, v] > 0 &&
+                         dist[u] != int.MaxValue && (long)dist[u] + graph[u, v] < dist[v])
                     {
                         parent[v] = u;
                         dist[v] = dist[u] + graph[u, v];

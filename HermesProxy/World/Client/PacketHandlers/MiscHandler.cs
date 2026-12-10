@@ -1,4 +1,5 @@
 using Framework;
+using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Objects;
@@ -165,7 +166,7 @@ namespace HermesProxy.World.Client
             }
             else
             {
-                corpse.MapID = corpse.ActualMapID = (int)GetSession().GameState.CurrentMapId;
+                corpse.MapID = corpse.ActualMapID = (int)(GetSession().GameState.CurrentMapId ?? 0);
             }
 
             SendPacketToClient(corpse);
@@ -284,7 +285,13 @@ namespace HermesProxy.World.Client
         {
             DungeonDifficultySet difficulty = new();
             int difficultyId = packet.ReadInt32();
-            difficulty.DifficultyID = (byte)Enum.Parse(typeof(DifficultyModern), ((DifficultyLegacy)difficultyId).ToString());
+            if (!Enum.IsDefined(typeof(DifficultyLegacy), difficultyId) ||
+                !Enum.TryParse(((DifficultyLegacy)difficultyId).ToString(), out DifficultyModern modernDifficulty))
+            {
+                Log.Print(LogType.Warn, $"Received unknown legacy dungeon difficulty {difficultyId}.");
+                return;
+            }
+            difficulty.DifficultyID = (byte)modernDifficulty;
             packet.ReadInt32(); // always 1
             packet.ReadInt32(); // IsInGroup
             SendPacketToClient(difficulty);

@@ -1,8 +1,9 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.Enums;
 using HermesProxy.World.Enums;
 using HermesProxy.World.Server.Packets;
 using System;
+using System.Collections.Generic;
 using System.Threading;
 
 namespace HermesProxy.World.Client
@@ -152,43 +153,71 @@ namespace HermesProxy.World.Client
             if (packet.CanRead())
                 arg2 = packet.ReadInt32();
 
-            if (GetSession().GameState.CurrentClientSpecialCast != null &&
-                GetSession().GameState.CurrentClientSpecialCast.SpellId == spellId)
+            var gameState = GetSession().GameState;
+            ClientCastRequest specialCast = null;
+            ClientCastRequest normalCast = null;
+            List<ClientCastRequest> pendingToFail = null;
+
+            lock (gameState.CastStateLock)
+            {
+                if (gameState.CurrentClientSpecialCast != null &&
+                    gameState.CurrentClientSpecialCast.SpellId == spellId)
+                {
+                    specialCast = gameState.CurrentClientSpecialCast;
+                    gameState.CurrentClientSpecialCast = null;
+                }
+                else if (gameState.CurrentClientNormalCast != null &&
+                         gameState.CurrentClientNormalCast.SpellId == spellId)
+                {
+                    normalCast = gameState.CurrentClientNormalCast;
+                    gameState.CurrentClientNormalCast = null;
+                    if (gameState.PendingClientCasts.Count > 0)
+                    {
+                        pendingToFail = new List<ClientCastRequest>(gameState.PendingClientCasts);
+                        gameState.PendingClientCasts.Clear();
+                    }
+                }
+            }
+
+            if (specialCast != null)
             {
                 CastFailed failed = new();
-                failed.SpellID = GetSession().GameState.CurrentClientSpecialCast.SpellId;
-                failed.SpellXSpellVisualID = GetSession().GameState.CurrentClientSpecialCast.SpellXSpellVisualId;
+                failed.SpellID = specialCast.SpellId;
+                failed.SpellXSpellVisualID = specialCast.SpellXSpellVisualId;
                 failed.Reason = LegacyVersion.ConvertSpellCastResult(reason);
-                failed.CastID = GetSession().GameState.CurrentClientSpecialCast.ServerGUID;
+                failed.CastID = specialCast.ServerGUID;
                 failed.FailedArg1 = arg1;
                 failed.FailedArg2 = arg2;
                 SendPacketToClient(failed);
-                GetSession().GameState.CurrentClientSpecialCast = null;
             }
-            else if (GetSession().GameState.CurrentClientNormalCast != null &&
-                    GetSession().GameState.CurrentClientNormalCast.SpellId == spellId)
+            else if (normalCast != null)
             {
-                if (!GetSession().GameState.CurrentClientNormalCast.HasStarted)
+                if (!normalCast.HasStarted)
                 {
                     SpellPrepare prepare2 = new SpellPrepare();
-                    prepare2.ClientCastID = GetSession().GameState.CurrentClientNormalCast.ClientGUID;
-                    prepare2.ServerCastID = GetSession().GameState.CurrentClientNormalCast.ServerGUID;
+                    prepare2.ClientCastID = normalCast.ClientGUID;
+                    prepare2.ServerCastID = normalCast.ServerGUID;
                     SendPacketToClient(prepare2);
                 }
 
                 CastFailed failed = new();
-                failed.SpellID = GetSession().GameState.CurrentClientNormalCast.SpellId;
-                failed.SpellXSpellVisualID = GetSession().GameState.CurrentClientNormalCast.SpellXSpellVisualId;
+                failed.SpellID = normalCast.SpellId;
+                failed.SpellXSpellVisualID = normalCast.SpellXSpellVisualId;
                 failed.Reason = LegacyVersion.ConvertSpellCastResult(reason);
-                failed.CastID = GetSession().GameState.CurrentClientNormalCast.ServerGUID;
+                failed.CastID = normalCast.ServerGUID;
                 failed.FailedArg1 = arg1;
                 failed.FailedArg2 = arg2;
                 SendPacketToClient(failed);
 
-                GetSession().GameState.CurrentClientNormalCast = null;
-                foreach (var pending in GetSession().GameState.PendingClientCasts)
-                    GetSession().InstanceSocket.SendCastRequestFailed(pending, false);
-                GetSession().GameState.PendingClientCasts.Clear();
+                if (pendingToFail != null)
+                {
+                    var instanceSocket = GetSession().InstanceSocket;
+                    if (instanceSocket != null)
+                    {
+                        foreach (var pending in pendingToFail)
+                            instanceSocket.SendCastRequestFailed(pending, false);
+                    }
+                }
             }
         }
 
@@ -205,15 +234,29 @@ namespace HermesProxy.World.Client
             if (status != 2)
                 return;
 
-            if (GetSession().GameState.CurrentClientPetCast == null ||
-                GetSession().GameState.CurrentClientPetCast.SpellId != spellId)
-                return;
+            var gameState = GetSession().GameState;
+            ClientCastRequest petCast;
+            List<ClientCastRequest> pendingToFail = null;
+            lock (gameState.CastStateLock)
+            {
+                if (gameState.CurrentClientPetCast == null ||
+                    gameState.CurrentClientPetCast.SpellId != spellId)
+                    return;
 
-            if (!GetSession().GameState.CurrentClientPetCast.HasStarted)
+                petCast = gameState.CurrentClientPetCast;
+                gameState.CurrentClientPetCast = null;
+                if (gameState.PendingClientPetCasts.Count > 0)
+                {
+                    pendingToFail = new List<ClientCastRequest>(gameState.PendingClientPetCasts);
+                    gameState.PendingClientPetCasts.Clear();
+                }
+            }
+
+            if (!petCast.HasStarted)
             {
                 SpellPrepare prepare2 = new SpellPrepare();
-                prepare2.ClientCastID = GetSession().GameState.CurrentClientPetCast.ClientGUID;
-                prepare2.ServerCastID = GetSession().GameState.CurrentClientPetCast.ServerGUID;
+                prepare2.ClientCastID = petCast.ClientGUID;
+                prepare2.ServerCastID = petCast.ServerGUID;
                 SendPacketToClient(prepare2);
             }
 
@@ -221,12 +264,18 @@ namespace HermesProxy.World.Client
             spell.SpellID = spellId;
             uint reason = packet.ReadUInt8();
             spell.Reason = LegacyVersion.ConvertSpellCastResult(reason);
-            spell.CastID = GetSession().GameState.CurrentClientPetCast.ServerGUID;
+            spell.CastID = petCast.ServerGUID;
             SendPacketToClient(spell);
 
-            foreach (var pending in GetSession().GameState.PendingClientPetCasts)
-                GetSession().InstanceSocket.SendCastRequestFailed(pending, true);
-            GetSession().GameState.PendingClientPetCasts.Clear();
+            if (pendingToFail != null)
+            {
+                var instanceSocket = GetSession().InstanceSocket;
+                if (instanceSocket != null)
+                {
+                    foreach (var pending in pendingToFail)
+                        instanceSocket.SendCastRequestFailed(pending, true);
+                }
+            }
         }
 
         [PacketHandler(Opcode.SMSG_PET_CAST_FAILED, ClientVersionBuild.V2_0_1_6180)]
@@ -242,15 +291,29 @@ namespace HermesProxy.World.Client
 
             uint spellId = packet.ReadUInt32();
 
-            if (GetSession().GameState.CurrentClientPetCast == null ||
-                GetSession().GameState.CurrentClientPetCast.SpellId != spellId)
-                return;
+            var gameState = GetSession().GameState;
+            ClientCastRequest petCast;
+            List<ClientCastRequest> pendingToFail = null;
+            lock (gameState.CastStateLock)
+            {
+                if (gameState.CurrentClientPetCast == null ||
+                    gameState.CurrentClientPetCast.SpellId != spellId)
+                    return;
 
-            if (!GetSession().GameState.CurrentClientPetCast.HasStarted)
+                petCast = gameState.CurrentClientPetCast;
+                gameState.CurrentClientPetCast = null;
+                if (gameState.PendingClientPetCasts.Count > 0)
+                {
+                    pendingToFail = new List<ClientCastRequest>(gameState.PendingClientPetCasts);
+                    gameState.PendingClientPetCasts.Clear();
+                }
+            }
+
+            if (!petCast.HasStarted)
             {
                 SpellPrepare prepare2 = new SpellPrepare();
-                prepare2.ClientCastID = GetSession().GameState.CurrentClientPetCast.ClientGUID;
-                prepare2.ServerCastID = GetSession().GameState.CurrentClientPetCast.ServerGUID;
+                prepare2.ClientCastID = petCast.ClientGUID;
+                prepare2.ServerCastID = petCast.ServerGUID;
                 SendPacketToClient(prepare2);
             }
 
@@ -258,7 +321,7 @@ namespace HermesProxy.World.Client
             failed.SpellID = spellId;
             uint reason = packet.ReadUInt8();
             failed.Reason = LegacyVersion.ConvertSpellCastResult(reason);
-            failed.CastID = GetSession().GameState.CurrentClientPetCast.ServerGUID;
+            failed.CastID = petCast.ServerGUID;
 
             if (packet.CanRead())
                 failed.FailedArg1 = packet.ReadInt32();
@@ -267,9 +330,15 @@ namespace HermesProxy.World.Client
 
             SendPacketToClient(failed);
 
-            foreach (var pending in GetSession().GameState.PendingClientPetCasts)
-                GetSession().InstanceSocket.SendCastRequestFailed(pending, true);
-            GetSession().GameState.PendingClientPetCasts.Clear();
+            if (pendingToFail != null)
+            {
+                var instanceSocket = GetSession().InstanceSocket;
+                if (instanceSocket != null)
+                {
+                    foreach (var pending in pendingToFail)
+                        instanceSocket.SendCastRequestFailed(pending, true);
+                }
+            }
         }
 
         [PacketHandler(Opcode.SMSG_SPELL_FAILED_OTHER)]
@@ -281,7 +350,8 @@ namespace HermesProxy.World.Client
             else
                 casterUnit = packet.ReadGuid().To128(GetSession().GameState);
 
-            if (casterUnit == GetSession().GameState.CurrentPlayerGuid)
+            var gameState = GetSession().GameState;
+            if (casterUnit == gameState.CurrentPlayerGuid)
             {
                 // Artificial lag is needed for spell packets,
                 // or spells will bug out and glow if spammed.
@@ -297,25 +367,29 @@ namespace HermesProxy.World.Client
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V3_0_2_9056))
                 reason = (byte)LegacyVersion.ConvertSpellCastResult(packet.ReadUInt8());
 
-            WowGuid128 castId;
-            uint spellVisual;
-            if (GetSession().GameState.CurrentPlayerGuid == casterUnit &&
-                GetSession().GameState.CurrentClientNormalCast != null &&
-                GetSession().GameState.CurrentClientNormalCast.SpellId == spellId)
+            WowGuid128 castId = null;
+            uint spellVisual = 0;
+            lock (gameState.CastStateLock)
             {
-                castId = GetSession().GameState.CurrentClientNormalCast.ServerGUID;
-                spellVisual = GetSession().GameState.CurrentClientNormalCast.SpellXSpellVisualId;
+                if (gameState.CurrentPlayerGuid == casterUnit &&
+                    gameState.CurrentClientNormalCast != null &&
+                    gameState.CurrentClientNormalCast.SpellId == spellId)
+                {
+                    castId = gameState.CurrentClientNormalCast.ServerGUID;
+                    spellVisual = gameState.CurrentClientNormalCast.SpellXSpellVisualId;
+                }
+                else if (gameState.CurrentPetGuid == casterUnit &&
+                         gameState.CurrentClientPetCast != null &&
+                         gameState.CurrentClientPetCast.SpellId == spellId)
+                {
+                    castId = gameState.CurrentClientPetCast.ServerGUID;
+                    spellVisual = gameState.CurrentClientPetCast.SpellXSpellVisualId;
+                }
             }
-            else if (GetSession().GameState.CurrentPetGuid == casterUnit &&
-                     GetSession().GameState.CurrentClientPetCast != null &&
-                     GetSession().GameState.CurrentClientPetCast.SpellId == spellId)
+
+            if (castId == null)
             {
-                castId = GetSession().GameState.CurrentClientPetCast.ServerGUID;
-                spellVisual = GetSession().GameState.CurrentClientPetCast.SpellXSpellVisualId;
-            }
-            else
-            {
-                castId = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, spellId, spellId + casterUnit.GetCounter());
+                castId = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, gameState.CurrentMapId ?? 0, spellId, spellId + casterUnit.GetCounter());
                 spellVisual = GameData.GetSpellVisual(spellId);
             }
 
@@ -339,103 +413,124 @@ namespace HermesProxy.World.Client
         [PacketHandler(Opcode.SMSG_SPELL_START)]
         void HandleSpellStart(WorldPacket packet)
         {
-            if (GetSession().GameState.CurrentMapId == null)
+            var gameState = GetSession().GameState;
+            if (gameState.CurrentMapId == null)
                 return;
 
             SpellStart spell = new SpellStart();
             spell.Cast = HandleSpellStartOrGo(packet, false);
 
             byte failPending = 0;
-            if (GetSession().GameState.CurrentPlayerGuid == spell.Cast.CasterUnit &&
-                GetSession().GameState.CurrentClientNormalCast != null &&
-                GetSession().GameState.CurrentClientNormalCast.SpellId == spell.Cast.SpellID)
+            SpellPrepare prepareToSend = null;
+            List<ClientCastRequest> pendingToFail = null;
+            lock (gameState.CastStateLock)
             {
-                spell.Cast.CastID = GetSession().GameState.CurrentClientNormalCast.ServerGUID;
-                spell.Cast.SpellXSpellVisualID = GetSession().GameState.CurrentClientNormalCast.SpellXSpellVisualId;
-                GetSession().GameState.CurrentClientNormalCast.HasStarted = true;
+                if (gameState.CurrentPlayerGuid == spell.Cast.CasterUnit &&
+                    gameState.CurrentClientNormalCast != null &&
+                    gameState.CurrentClientNormalCast.SpellId == spell.Cast.SpellID)
+                {
+                    spell.Cast.CastID = gameState.CurrentClientNormalCast.ServerGUID;
+                    spell.Cast.SpellXSpellVisualID = gameState.CurrentClientNormalCast.SpellXSpellVisualId;
+                    gameState.CurrentClientNormalCast.HasStarted = true;
 
-                SpellPrepare prepare = new();
-                prepare.ClientCastID = GetSession().GameState.CurrentClientNormalCast.ClientGUID;
-                prepare.ServerCastID = spell.Cast.CastID;
-                SendPacketToClient(prepare);
-                failPending = 1;
-            }
-            else if (GetSession().GameState.CurrentPetGuid == spell.Cast.CasterUnit &&
-                     GetSession().GameState.CurrentClientPetCast != null &&
-                     GetSession().GameState.CurrentClientPetCast.SpellId == spell.Cast.SpellID)
-            {
-                spell.Cast.CastID = GetSession().GameState.CurrentClientPetCast.ServerGUID;
-                spell.Cast.SpellXSpellVisualID = GetSession().GameState.CurrentClientPetCast.SpellXSpellVisualId;
-                GetSession().GameState.CurrentClientPetCast.HasStarted = true;
+                    prepareToSend = new SpellPrepare
+                    {
+                        ClientCastID = gameState.CurrentClientNormalCast.ClientGUID,
+                        ServerCastID = spell.Cast.CastID
+                    };
+                    if (gameState.PendingClientCasts.Count > 0)
+                    {
+                        pendingToFail = new List<ClientCastRequest>(gameState.PendingClientCasts);
+                        gameState.PendingClientCasts.Clear();
+                    }
+                    failPending = 1;
+                }
+                else if (gameState.CurrentPetGuid == spell.Cast.CasterUnit &&
+                         gameState.CurrentClientPetCast != null &&
+                         gameState.CurrentClientPetCast.SpellId == spell.Cast.SpellID)
+                {
+                    spell.Cast.CastID = gameState.CurrentClientPetCast.ServerGUID;
+                    spell.Cast.SpellXSpellVisualID = gameState.CurrentClientPetCast.SpellXSpellVisualId;
+                    gameState.CurrentClientPetCast.HasStarted = true;
 
-                SpellPrepare prepare = new();
-                prepare.ClientCastID = GetSession().GameState.CurrentClientPetCast.ClientGUID;
-                prepare.ServerCastID = spell.Cast.CastID;
-                SendPacketToClient(prepare);
-                failPending = 2;
+                    prepareToSend = new SpellPrepare
+                    {
+                        ClientCastID = gameState.CurrentClientPetCast.ClientGUID,
+                        ServerCastID = spell.Cast.CastID
+                    };
+                    if (gameState.PendingClientPetCasts.Count > 0)
+                    {
+                        pendingToFail = new List<ClientCastRequest>(gameState.PendingClientPetCasts);
+                        gameState.PendingClientPetCasts.Clear();
+                    }
+                    failPending = 2;
+                }
             }
+
+            if (prepareToSend != null)
+                SendPacketToClient(prepareToSend);
 
             if (LegacyVersion.RemovedInVersion(ClientVersionBuild.V2_0_1_6180))
             {
                 // We need spell id for SMSG_SPELL_DISPELL_LOG since its not sent by server
                 if (GameData.DispellSpells.Contains((uint)spell.Cast.SpellID))
-                    GetSession().GameState.LastDispellSpellId = (uint)spell.Cast.SpellID;
+                    gameState.LastDispellSpellId = (uint)spell.Cast.SpellID;
             }
 
             SendPacketToClient(spell);
 
-            if (failPending == 1)
+            if (pendingToFail != null)
             {
-                foreach (var pending in GetSession().GameState.PendingClientCasts)
-                    GetSession().InstanceSocket.SendCastRequestFailed(pending, false);
-                GetSession().GameState.PendingClientCasts.Clear();
-            }
-            else if (failPending == 2)
-            {
-                foreach (var pending in GetSession().GameState.PendingClientPetCasts)
-                    GetSession().InstanceSocket.SendCastRequestFailed(pending, true);
-                GetSession().GameState.PendingClientPetCasts.Clear();
+                var instanceSocket = GetSession().InstanceSocket;
+                if (instanceSocket != null)
+                {
+                    bool isPet = failPending == 2;
+                    foreach (var pending in pendingToFail)
+                        instanceSocket.SendCastRequestFailed(pending, isPet);
+                }
             }
         }
 
         [PacketHandler(Opcode.SMSG_SPELL_GO)]
         void HandleSpellGo(WorldPacket packet)
         {
-            if (GetSession().GameState.CurrentMapId == null)
+            var gameState = GetSession().GameState;
+            if (gameState.CurrentMapId == null)
                 return;
 
             SpellGo spell = new SpellGo();
             spell.Cast = HandleSpellStartOrGo(packet, true);
-            if (GetSession().GameState.CurrentPlayerGuid == spell.Cast.CasterUnit &&
-                GetSession().GameState.CurrentClientNormalCast != null &&
-                GetSession().GameState.CurrentClientNormalCast.SpellId == spell.Cast.SpellID)
+            lock (gameState.CastStateLock)
             {
-                spell.Cast.CastID = GetSession().GameState.CurrentClientNormalCast.ServerGUID;
-                spell.Cast.SpellXSpellVisualID = GetSession().GameState.CurrentClientNormalCast.SpellXSpellVisualId;
-                GetSession().GameState.CurrentClientNormalCast = null;
-
-            }
-            else if (GetSession().GameState.CurrentPlayerGuid == spell.Cast.CasterUnit &&
-                GetSession().GameState.CurrentClientSpecialCast != null &&
-                GetSession().GameState.CurrentClientSpecialCast.SpellId == spell.Cast.SpellID)
-            {
-                spell.Cast.CastID = GetSession().GameState.CurrentClientSpecialCast.ServerGUID;
-                spell.Cast.SpellXSpellVisualID = GetSession().GameState.CurrentClientSpecialCast.SpellXSpellVisualId;
-                GetSession().GameState.CurrentClientSpecialCast = null;
-
-            }
-            else if (GetSession().GameState.CurrentPetGuid == spell.Cast.CasterUnit &&
-                     GetSession().GameState.CurrentClientPetCast != null &&
-                     GetSession().GameState.CurrentClientPetCast.SpellId == spell.Cast.SpellID)
-            {
-                spell.Cast.CastID = GetSession().GameState.CurrentClientPetCast.ServerGUID;
-                spell.Cast.SpellXSpellVisualID = GetSession().GameState.CurrentClientPetCast.SpellXSpellVisualId;
-                GetSession().GameState.CurrentClientPetCast = null;
+                if (gameState.CurrentPlayerGuid == spell.Cast.CasterUnit &&
+                    gameState.CurrentClientNormalCast != null &&
+                    gameState.CurrentClientNormalCast.SpellId == spell.Cast.SpellID)
+                {
+                    spell.Cast.CastID = gameState.CurrentClientNormalCast.ServerGUID;
+                    spell.Cast.SpellXSpellVisualID = gameState.CurrentClientNormalCast.SpellXSpellVisualId;
+                    gameState.CurrentClientNormalCast = null;
+                }
+                else if (gameState.CurrentPlayerGuid == spell.Cast.CasterUnit &&
+                    gameState.CurrentClientSpecialCast != null &&
+                    gameState.CurrentClientSpecialCast.SpellId == spell.Cast.SpellID)
+                {
+                    spell.Cast.CastID = gameState.CurrentClientSpecialCast.ServerGUID;
+                    spell.Cast.SpellXSpellVisualID = gameState.CurrentClientSpecialCast.SpellXSpellVisualId;
+                    gameState.CurrentClientSpecialCast = null;
+                }
+                else if (gameState.CurrentPetGuid == spell.Cast.CasterUnit &&
+                         gameState.CurrentClientPetCast != null &&
+                         gameState.CurrentClientPetCast.SpellId == spell.Cast.SpellID)
+                {
+                    spell.Cast.CastID = gameState.CurrentClientPetCast.ServerGUID;
+                    spell.Cast.SpellXSpellVisualID = gameState.CurrentClientPetCast.SpellXSpellVisualId;
+                    gameState.CurrentClientPetCast = null;
+                }
             }
             if (!spell.Cast.CasterUnit.IsEmpty() && GameData.AuraSpells.Contains((uint)spell.Cast.SpellID))
             {
                 foreach (WowGuid128 target in spell.Cast.HitTargets)
-                    GetSession().GameState.StoreLastAuraCasterOnTarget(target, (uint)spell.Cast.SpellID, spell.Cast.CasterUnit);
+                    gameState.StoreLastAuraCasterOnTarget(target, (uint)spell.Cast.SpellID, spell.Cast.CasterUnit);
             }
                 
             SendPacketToClient(spell);
@@ -447,7 +542,6 @@ namespace HermesProxy.World.Client
 
             dbdata.CasterGUID = packet.ReadPackedGuid().To128(GetSession().GameState);
             dbdata.CasterUnit = packet.ReadPackedGuid().To128(GetSession().GameState);
-
             if (dbdata.CasterUnit == GetSession().GameState.CurrentPlayerGuid)
             {
                 // Artificial lag is needed for spell packets,
@@ -461,7 +555,7 @@ namespace HermesProxy.World.Client
 
             dbdata.SpellID = packet.ReadInt32();
             dbdata.SpellXSpellVisualID = GameData.GetSpellVisual((uint)dbdata.SpellID);
-            dbdata.CastID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, (uint)dbdata.SpellID, (ulong)dbdata.SpellID + dbdata.CasterUnit.GetCounter());
+            dbdata.CastID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, GetSession().GameState.CurrentMapId ?? 0, (uint)dbdata.SpellID, (ulong)dbdata.SpellID + dbdata.CasterUnit.GetCounter());
 
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180) && LegacyVersion.RemovedInVersion(ClientVersionBuild.V3_0_2_9056) && !isSpellGo)
                 packet.ReadUInt8(); // cast count
@@ -716,7 +810,7 @@ namespace HermesProxy.World.Client
             spell.CasterGUID = packet.ReadPackedGuid().To128(GetSession().GameState);
             spell.SpellID = packet.ReadUInt32();
             spell.SpellXSpellVisualID = GameData.GetSpellVisual(spell.SpellID);
-            spell.CastID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, spell.SpellID, spell.SpellID + spell.CasterGUID.GetCounter());
+            spell.CastID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, GetSession().GameState.CurrentMapId ?? 0, spell.SpellID, spell.SpellID + spell.CasterGUID.GetCounter());
             spell.Damage = packet.ReadInt32();
             spell.OriginalDamage = spell.Damage;
 

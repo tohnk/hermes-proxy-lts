@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -73,10 +73,11 @@ namespace HermesProxy.World.Server.Packets
         public override void Write()
         {
             _worldPacket.WriteUInt32(VirtualRealmAddress);
-            _worldPacket.WriteInt32(GameData.Hotfixes.Count);
+            var hotfixes = GameData.GetHotfixesSnapshot();
+            _worldPacket.WriteInt32(hotfixes.Count);
 
-            foreach (var hotfix in GameData.Hotfixes)
-                hotfix.Value.WriteAvailable(_worldPacket);
+            foreach (var hotfix in hotfixes)
+                hotfix.WriteAvailable(_worldPacket);
         }
 
         public uint VirtualRealmAddress;
@@ -91,7 +92,12 @@ namespace HermesProxy.World.Server.Packets
             ClientBuild = _worldPacket.ReadUInt32();
             DataBuild = _worldPacket.ReadUInt32();
 
+            const uint MaxHotfixRequestCount = 4096;
             uint hotfixCount = _worldPacket.ReadUInt32();
+            uint maxReadable = (uint)(_worldPacket.GetRemainingBytes() / sizeof(uint));
+            if (hotfixCount > MaxHotfixRequestCount || hotfixCount > maxReadable)
+                throw new System.IO.InvalidDataException($"HotfixRequest count {hotfixCount} exceeds allowed limit.");
+
             for (var i = 0; i < hotfixCount; ++i)
                 Hotfixes.Add(_worldPacket.ReadUInt32());
         }
@@ -108,17 +114,20 @@ namespace HermesProxy.World.Server.Packets
         public override void Write()
         {
             _worldPacket.WriteInt32(Hotfixes.Count);
+            var payloads = new List<byte[]>(Hotfixes.Count);
             uint totalDataSize = 0;
             foreach (HotfixRecord hotfix in Hotfixes)
             {
-                totalDataSize += hotfix.HotfixContent.GetSize();
-                hotfix.WriteConnect(_worldPacket);
+                byte[] bytes = hotfix.GetContentBytes();
+                payloads.Add(bytes);
+                totalDataSize += (uint)bytes.Length;
+                hotfix.WriteConnect(_worldPacket, (uint)bytes.Length);
             }
 
             _worldPacket.WriteUInt32(totalDataSize);
-            foreach(HotfixRecord hotfix in Hotfixes)
+            foreach (byte[] bytes in payloads)
             {
-                _worldPacket.WriteBytes(hotfix.HotfixContent);
+                _worldPacket.WriteBytes(bytes);
             }
         }
 

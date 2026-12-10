@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Linq;
 using Framework.Constants;
 using Framework.Logging;
@@ -128,7 +128,14 @@ namespace HermesProxy.World.Server
                 return;
             }
 
-            GetSession().AccountMetaDataMgr.SaveLastSelectedCharacter(realm.Name, selectedChar.Name, playerLogin.Guid.Low, Time.UnixTime);
+            var ownCharacter = GetSession().GameState.OwnCharacters.FirstOrDefault(x => x.CharacterGuid == playerLogin.Guid);
+            if (ownCharacter == null)
+            {
+                Log.Print(LogType.Error, $"Player tried to log in with character not in OwnCharacters: {playerLogin.Guid}");
+                return;
+            }
+
+            GetSession().AccountMetaDataMgr?.SaveLastSelectedCharacter(realm.Name, selectedChar.Name, playerLogin.Guid.Low, Time.UnixTime);
 
             if (GetSession().AuthClient != null)
                 GetSession().AuthClient.Disconnect();
@@ -137,7 +144,7 @@ namespace HermesProxy.World.Server
             GetSession().GameState.IsConnectedToInstance = true;
             GetSession().GameState.IsFirstEnterWorld = true;
             GetSession().GameState.CurrentPlayerGuid = playerLogin.Guid;
-            GetSession().GameState.CurrentPlayerInfo = GetSession().GameState.OwnCharacters.Single(x => x.CharacterGuid == playerLogin.Guid);
+            GetSession().GameState.CurrentPlayerInfo = ownCharacter;
             GetSession().GameState.CurrentPlayerStorage.LoadCurrentPlayer();
 
             WorldPacket packet = new WorldPacket(Opcode.CMSG_PLAYER_LOGIN);
@@ -275,7 +282,11 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_REORDER_CHARACTERS)]
         void HandleCharacterRenameRequest(ReorderCharacters reorder)
         {
-            GetSession().AccountMetaDataMgr.SaveCharacterOrder(GetSession().Realm.Name, reorder.changedPositionsList, GetSession().GameState.OwnCharacters);
+            var realm = GetSession().Realm;
+            if (realm == null || GetSession().AccountMetaDataMgr == null)
+                return;
+
+            GetSession().AccountMetaDataMgr.SaveCharacterOrder(realm.Name, reorder.changedPositionsList, GetSession().GameState.OwnCharacters);
         }
     }
 }

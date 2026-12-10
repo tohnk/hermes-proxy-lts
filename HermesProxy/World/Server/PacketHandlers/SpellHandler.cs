@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using Framework.Constants;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -30,7 +30,7 @@ namespace HermesProxy.World.Server
                 if (target.Flags.HasFlag(SpellCastTargetFlags.UnitMinipet))
                     targetFlags |= SpellCastTargetFlags.UnitMinipet;
             }
-            if (target.Item != null & !target.Item.IsEmpty())
+            if (target.Item != null && !target.Item.IsEmpty())
             {
                 if (target.Flags.HasFlag(SpellCastTargetFlags.Item))
                     targetFlags |= SpellCastTargetFlags.Item;
@@ -79,6 +79,43 @@ namespace HermesProxy.World.Server
             if (targetFlags.HasAnyFlag(SpellCastTargetFlags.String))
                 packet.WriteCString(target.Name);
         }
+
+        private readonly object _spellSendOrderLock = new();
+        private System.Threading.Tasks.Task _lastSpellSendTask = System.Threading.Tasks.Task.CompletedTask;
+
+        void SendSpellPacketToServer(WorldPacket packet)
+        {
+            int delayMs = Math.Min(Settings.ServerSpellDelay, 1000);
+            if (delayMs <= 0)
+            {
+                SendPacketToServer(packet);
+                return;
+            }
+
+            lock (_spellSendOrderLock)
+            {
+                var prev = _lastSpellSendTask;
+                _lastSpellSendTask = System.Threading.Tasks.Task.Run(async () =>
+                {
+                    try
+                    {
+                        await prev.ConfigureAwait(false);
+                    }
+                    catch { }
+
+                    try
+                    {
+                        await System.Threading.Tasks.Task.Delay(delayMs).ConfigureAwait(false);
+                        SendPacketToServer(packet);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Print(LogType.Error, $"Failed to forward delayed spell packet: {ex.Message}");
+                    }
+                });
+            }
+        }
+
         public void SendCastRequestFailed(ClientCastRequest castRequest, bool isPet)
         {
             if (!castRequest.HasStarted)
@@ -110,74 +147,98 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_CAST_SPELL)]
         void HandleCastSpell(CastSpell cast)
         {
-            // Artificial lag is needed for spell packets,
-            // or spells will bug out and glow if spammed.
-            if (Settings.ServerSpellDelay > 0)
-                Thread.Sleep(Settings.ServerSpellDelay);
+            var gameState = GetSession().GameState;
+            uint? mapId = gameState.CurrentMapId;
+            WowGuid128 playerGuid = gameState.CurrentPlayerGuid;
+            if (!mapId.HasValue || playerGuid == null)
+                return;
 
             if (GameData.NextMeleeSpells.Contains(cast.Cast.SpellID) ||
                 GameData.AutoRepeatSpells.Contains(cast.Cast.SpellID))
             {
                 ClientCastRequest castRequest = new ClientCastRequest();
-                castRequest.Timestamp = Environment.TickCount;
+                castRequest.Timestamp = Environment.TickCount64;
                 castRequest.SpellId = cast.Cast.SpellID;
                 castRequest.SpellXSpellVisualId = cast.Cast.SpellXSpellVisualID;
                 castRequest.ClientGUID = cast.Cast.CastID;
-                
-                if (GetSession().GameState.CurrentClientSpecialCast != null)
+
+                bool alreadyActive;
+                lock (gameState.CastStateLock)
                 {
-                    castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, cast.Cast.SpellID, 10000 + cast.Cast.CastID.GetCounter());
+                    if (gameState.CurrentClientSpecialCast != null)
+                    {
+                        alreadyActive = true;
+                        castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, mapId.Value, cast.Cast.SpellID, 10000 + cast.Cast.CastID.GetCounter());
+                    }
+                    else
+                    {
+                        alreadyActive = false;
+                        castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, mapId.Value, cast.Cast.SpellID, cast.Cast.SpellID + playerGuid.GetCounter());
+                        gameState.CurrentClientSpecialCast = castRequest;
+                    }
+                }
+
+                if (alreadyActive)
+                {
                     SendCastRequestFailed(castRequest, false);
                     return;
                 }
-                else
-                {
-                    castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, cast.Cast.SpellID, cast.Cast.SpellID + GetSession().GameState.CurrentPlayerGuid.GetCounter());
 
-                    SpellPrepare prepare = new SpellPrepare();
-                    prepare.ClientCastID = cast.Cast.CastID;
-                    prepare.ServerCastID = castRequest.ServerGUID;
-                    SendPacket(prepare);
-
-                    GetSession().GameState.CurrentClientSpecialCast = castRequest;
-                } 
+                SpellPrepare prepare = new SpellPrepare();
+                prepare.ClientCastID = cast.Cast.CastID;
+                prepare.ServerCastID = castRequest.ServerGUID;
+                SendPacket(prepare);
             }
             else
             {
                 ClientCastRequest castRequest = new ClientCastRequest();
-                castRequest.Timestamp = Environment.TickCount;
+                castRequest.Timestamp = Environment.TickCount64;
                 castRequest.SpellId = cast.Cast.SpellID;
                 castRequest.SpellXSpellVisualId = cast.Cast.SpellXSpellVisualID;
                 castRequest.ClientGUID = cast.Cast.CastID;
-                castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, cast.Cast.SpellID, 10000 + cast.Cast.CastID.GetCounter());
+                castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, mapId.Value, cast.Cast.SpellID, 10000 + cast.Cast.CastID.GetCounter());
 
-                if (GetSession().GameState.CurrentClientNormalCast != null)
+                System.Collections.Generic.List<ClientCastRequest> toFail = null;
+                bool deferredOrFailed = false;
+                lock (gameState.CastStateLock)
                 {
-                    if (GetSession().GameState.CurrentClientNormalCast.HasStarted)
+                    if (gameState.CurrentClientNormalCast != null)
                     {
-                        SendCastRequestFailed(castRequest, false);
+                        deferredOrFailed = true;
+                        if (gameState.CurrentClientNormalCast.HasStarted)
+                        {
+                            toFail = new System.Collections.Generic.List<ClientCastRequest> { castRequest };
+                        }
+                        else if (gameState.CurrentClientNormalCast.Timestamp + 10000 < castRequest.Timestamp)
+                        {
+                            Log.Print(LogType.Warn, $"Clearing CurrentClientNormalCast because of 10 sec timeout! (oldSpell:{gameState.CurrentClientNormalCast.SpellId} newSpell:{castRequest.SpellId})");
+                            Log.Print(LogType.Warn, "Are you playing on a server with another patch?");
+                            toFail = new System.Collections.Generic.List<ClientCastRequest> { gameState.CurrentClientNormalCast };
+                            gameState.CurrentClientNormalCast = null;
+                            toFail.AddRange(gameState.PendingClientCasts);
+                            gameState.PendingClientCasts.Clear();
+                            toFail.Add(castRequest);
+                        }
+                        else
+                        {
+                            gameState.PendingClientCasts.Add(castRequest);
+                        }
                     }
                     else
                     {
-                        // Sometimes we dont clear the CurrentCast when we dont get the correct SMSG_SPELL_GO
-                        if (GetSession().GameState.CurrentClientNormalCast.Timestamp + 10000 < castRequest.Timestamp)
-                        {
-                            Log.Print(LogType.Warn, $"Clearing CurrentClientNormalCast because of 10 sec timeout! (oldSpell:{GetSession().GameState.CurrentClientNormalCast.SpellId} newSpell:{castRequest.SpellId})");
-                            Log.Print(LogType.Warn, "Are you playing on a server with another patch?");
-                            SendCastRequestFailed(GetSession().GameState.CurrentClientNormalCast, false);
-                            GetSession().GameState.CurrentClientNormalCast = null;
-                            foreach (var pending in GetSession().GameState.PendingClientCasts)
-                                SendCastRequestFailed(pending, false);
-                            GetSession().GameState.PendingClientCasts.Clear();
-                            SendCastRequestFailed(castRequest, false);
-                        }
-                        else
-                            GetSession().GameState.PendingClientCasts.Add(castRequest);
+                        gameState.CurrentClientNormalCast = castRequest;
+                    }
+                }
+
+                if (deferredOrFailed)
+                {
+                    if (toFail != null)
+                    {
+                        foreach (var req in toFail)
+                            SendCastRequestFailed(req, false);
                     }
                     return;
                 }
-
-                GetSession().GameState.CurrentClientNormalCast = castRequest;
             }
 
             SpellCastTargetFlags targetFlags = ConvertSpellTargetFlags(cast.Cast.Target);
@@ -199,49 +260,63 @@ namespace HermesProxy.World.Server
                 packet.WriteUInt8((byte)cast.Cast.SendCastFlags);
             }
             WriteSpellTargets(cast.Cast.Target, targetFlags, packet);
-            SendPacketToServer(packet);
+            SendSpellPacketToServer(packet);
         }
         [PacketHandler(Opcode.CMSG_PET_CAST_SPELL)]
         void HandlePetCastSpell(PetCastSpell cast)
         {
-            // Artificial lag is needed for spell packets,
-            // or spells will bug out and glow if spammed.
-            if (Settings.ServerSpellDelay > 0)
-                Thread.Sleep(Settings.ServerSpellDelay);
+            var gameState = GetSession().GameState;
+            uint? mapId = gameState.CurrentMapId;
+            if (!mapId.HasValue)
+                return;
 
             ClientCastRequest castRequest = new ClientCastRequest();
-            castRequest.Timestamp = Environment.TickCount;
+            castRequest.Timestamp = Environment.TickCount64;
             castRequest.SpellId = cast.Cast.SpellID;
             castRequest.SpellXSpellVisualId = cast.Cast.SpellXSpellVisualID;
             castRequest.ClientGUID = cast.Cast.CastID;
-            castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, cast.Cast.SpellID, 10000 + cast.Cast.CastID.GetCounter());
+            castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, mapId.Value, cast.Cast.SpellID, 10000 + cast.Cast.CastID.GetCounter());
 
-            if (GetSession().GameState.CurrentClientPetCast != null)
+            System.Collections.Generic.List<ClientCastRequest> toFail = null;
+            bool deferredOrFailed = false;
+            lock (gameState.CastStateLock)
             {
-                if (GetSession().GameState.CurrentClientPetCast.HasStarted)
+                if (gameState.CurrentClientPetCast != null)
                 {
-                    SendCastRequestFailed(castRequest, true);
+                    deferredOrFailed = true;
+                    if (gameState.CurrentClientPetCast.HasStarted)
+                    {
+                        toFail = new System.Collections.Generic.List<ClientCastRequest> { castRequest };
+                    }
+                    else if (gameState.CurrentClientPetCast.Timestamp + 10000 < castRequest.Timestamp)
+                    {
+                        Log.Print(LogType.Warn, $"Clearing CurrentClientPetCast because of 10 sec timeout! (oldSpell:{gameState.CurrentClientPetCast.SpellId} newSpell:{castRequest.SpellId})");
+                        toFail = new System.Collections.Generic.List<ClientCastRequest> { gameState.CurrentClientPetCast };
+                        gameState.CurrentClientPetCast = null;
+                        toFail.AddRange(gameState.PendingClientPetCasts);
+                        gameState.PendingClientPetCasts.Clear();
+                        toFail.Add(castRequest);
+                    }
+                    else
+                    {
+                        gameState.PendingClientPetCasts.Add(castRequest);
+                    }
                 }
                 else
                 {
-                    // Sometimes we dont clear the CurrentCast when we dont get the correct SMSG_SPELL_GO
-                    if (GetSession().GameState.CurrentClientPetCast.Timestamp + 10000 < castRequest.Timestamp)
-                    {
-                        Log.Print(LogType.Warn, $"Clearing CurrentClientPetCast because of 10 sec timeout! (oldSpell:{GetSession().GameState.CurrentClientPetCast.SpellId} newSpell:{castRequest.SpellId})");
-                        SendCastRequestFailed(GetSession().GameState.CurrentClientPetCast, true);
-                        GetSession().GameState.CurrentClientPetCast = null;
-                        foreach (var pending in GetSession().GameState.PendingClientPetCasts)
-                            SendCastRequestFailed(pending, true);
-                        GetSession().GameState.PendingClientPetCasts.Clear();
-                        SendCastRequestFailed(castRequest, true);
-                    }
-                    else
-                        GetSession().GameState.PendingClientPetCasts.Add(castRequest);
+                    gameState.CurrentClientPetCast = castRequest;
+                }
+            }
+
+            if (deferredOrFailed)
+            {
+                if (toFail != null)
+                {
+                    foreach (var req in toFail)
+                        SendCastRequestFailed(req, true);
                 }
                 return;
             }
-
-            GetSession().GameState.CurrentClientPetCast = castRequest;
 
             SpellCastTargetFlags targetFlags = ConvertSpellTargetFlags(cast.Cast.Target);
 
@@ -253,57 +328,71 @@ namespace HermesProxy.World.Server
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V3_0_2_9056))
                 packet.WriteUInt8((byte)cast.Cast.SendCastFlags);
             WriteSpellTargets(cast.Cast.Target, targetFlags, packet);
-            SendPacketToServer(packet);
+            SendSpellPacketToServer(packet);
         }
         [PacketHandler(Opcode.CMSG_USE_ITEM)]
         void HandleUseItem(UseItem use)
         {
-            // Artificial lag is needed for spell packets,
-            // or spells will bug out and glow if spammed.
-            if (Settings.ServerSpellDelay > 0)
-                Thread.Sleep(Settings.ServerSpellDelay);
+            var gameState = GetSession().GameState;
+            uint? mapId = gameState.CurrentMapId;
+            if (!mapId.HasValue)
+                return;
 
             ClientCastRequest castRequest = new ClientCastRequest();
-            castRequest.Timestamp = Environment.TickCount;
+            castRequest.Timestamp = Environment.TickCount64;
             castRequest.SpellId = use.Cast.SpellID;
             castRequest.SpellXSpellVisualId = use.Cast.SpellXSpellVisualID;
             castRequest.ClientGUID = use.Cast.CastID;
-            castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, (uint)GetSession().GameState.CurrentMapId, use.Cast.SpellID, 10000 + use.Cast.CastID.GetCounter());
+            castRequest.ServerGUID = WowGuid128.Create(HighGuidType703.Cast, SpellCastSource.Normal, mapId.Value, use.Cast.SpellID, 10000 + use.Cast.CastID.GetCounter());
             castRequest.ItemGUID = use.CastItem;
 
-            if (GetSession().GameState.CurrentClientNormalCast != null)
+            System.Collections.Generic.List<ClientCastRequest> toFail = null;
+            bool deferredOrFailed = false;
+            lock (gameState.CastStateLock)
             {
-                if (GetSession().GameState.CurrentClientNormalCast.HasStarted)
+                if (gameState.CurrentClientNormalCast != null)
                 {
-                    SendCastRequestFailed(castRequest, false);
+                    deferredOrFailed = true;
+                    if (gameState.CurrentClientNormalCast.HasStarted)
+                    {
+                        toFail = new System.Collections.Generic.List<ClientCastRequest> { castRequest };
+                    }
+                    else if (gameState.CurrentClientNormalCast.Timestamp + 10000 < castRequest.Timestamp)
+                    {
+                        Log.Print(LogType.Warn, $"Clearing CurrentClientNormalCast because of 10 sec timeout! (oldSpell:{gameState.CurrentClientNormalCast.SpellId} newSpell:{castRequest.SpellId})");
+                        toFail = new System.Collections.Generic.List<ClientCastRequest> { gameState.CurrentClientNormalCast };
+                        gameState.CurrentClientNormalCast = null;
+                        toFail.AddRange(gameState.PendingClientCasts);
+                        gameState.PendingClientCasts.Clear();
+                        toFail.Add(castRequest);
+                    }
+                    else
+                    {
+                        gameState.PendingClientCasts.Add(castRequest);
+                    }
                 }
                 else
                 {
-                    // Sometimes we dont clear the CurrentCast when we dont get the correct SMSG_SPELL_GO
-                    if (GetSession().GameState.CurrentClientNormalCast.Timestamp + 10000 < castRequest.Timestamp)
-                    {
-                        Log.Print(LogType.Warn, $"Clearing CurrentClientNormalCast because of 10 sec timeout! (oldSpell:{GetSession().GameState.CurrentClientNormalCast.SpellId} newSpell:{castRequest.SpellId})");
-                        SendCastRequestFailed(GetSession().GameState.CurrentClientNormalCast, false);
-                        GetSession().GameState.CurrentClientNormalCast = null;
-                        foreach (var pending in GetSession().GameState.PendingClientCasts)
-                            SendCastRequestFailed(pending, false);
-                        GetSession().GameState.PendingClientCasts.Clear();
-                        SendCastRequestFailed(castRequest, false);
-                    }
-                    else
-                        GetSession().GameState.PendingClientCasts.Add(castRequest);
+                    gameState.CurrentClientNormalCast = castRequest;
+                }
+            }
+
+            if (deferredOrFailed)
+            {
+                if (toFail != null)
+                {
+                    foreach (var req in toFail)
+                        SendCastRequestFailed(req, false);
                 }
                 return;
             }
-
-            GetSession().GameState.CurrentClientNormalCast = castRequest;
 
             WorldPacket packet = new WorldPacket(Opcode.CMSG_USE_ITEM);
             byte containerSlot = use.PackSlot != Enums.Classic.InventorySlots.Bag0 ? ModernVersion.AdjustInventorySlot(use.PackSlot) : use.PackSlot;
             byte slot = use.PackSlot == Enums.Classic.InventorySlots.Bag0 ? ModernVersion.AdjustInventorySlot(use.Slot) : use.Slot;
             packet.WriteUInt8(containerSlot);
             packet.WriteUInt8(slot);
-            packet.WriteUInt8(GetSession().GameState.GetItemSpellSlot(use.CastItem, use.Cast.SpellID));
+            packet.WriteUInt8(gameState.GetItemSpellSlot(use.CastItem, use.Cast.SpellID));
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V2_0_1_6180))
             {
                 packet.WriteUInt8(0); // cast count;
@@ -311,44 +400,29 @@ namespace HermesProxy.World.Server
             }
             SpellCastTargetFlags targetFlags = ConvertSpellTargetFlags(use.Cast.Target);
             WriteSpellTargets(use.Cast.Target, targetFlags, packet);
-            SendPacketToServer(packet);
+            SendSpellPacketToServer(packet);
         }
         [PacketHandler(Opcode.CMSG_CANCEL_CAST)]
         void HandleCancelCast(CancelCast cast)
         {
-            // Artificial lag is needed for spell packets,
-            // or spells will bug out and glow if spammed.
-            if (Settings.ServerSpellDelay > 0)
-                Thread.Sleep(Settings.ServerSpellDelay);
-
             WorldPacket packet = new WorldPacket(Opcode.CMSG_CANCEL_CAST);
             if (LegacyVersion.AddedInVersion(ClientVersionBuild.V3_0_2_9056))
                 packet.WriteUInt8(0);
             packet.WriteUInt32(cast.SpellID);
-            SendPacketToServer(packet);
+            SendSpellPacketToServer(packet);
         }
         [PacketHandler(Opcode.CMSG_CANCEL_CHANNELLING)]
         void HandleCancelChannelling(CancelChannelling cast)
         {
-            // Artificial lag is needed for spell packets,
-            // or spells will bug out and glow if spammed.
-            if (Settings.ServerSpellDelay > 0)
-                Thread.Sleep(Settings.ServerSpellDelay);
-
             WorldPacket packet = new WorldPacket(Opcode.CMSG_CANCEL_CHANNELLING);
             packet.WriteInt32(cast.SpellID);
-            SendPacketToServer(packet);
+            SendSpellPacketToServer(packet);
         }
         [PacketHandler(Opcode.CMSG_CANCEL_AUTO_REPEAT_SPELL)]
         void HandleCancelAutoRepeatSpell(CancelAutoRepeatSpell spell)
         {
-            // Artificial lag is needed for spell packets,
-            // or spells will bug out and glow if spammed.
-            if (Settings.ServerSpellDelay > 0)
-                Thread.Sleep(Settings.ServerSpellDelay);
-
             WorldPacket packet = new WorldPacket(Opcode.CMSG_CANCEL_AUTO_REPEAT_SPELL);
-            SendPacketToServer(packet);
+            SendSpellPacketToServer(packet);
         }
         [PacketHandler(Opcode.CMSG_CANCEL_AURA)]
         void HandleCancelAura(CancelAura aura)
@@ -368,13 +442,17 @@ namespace HermesProxy.World.Server
             else
             {
                 WowGuid128 guid = GetSession().GameState.CurrentPlayerGuid;
+                var worldClient = GetSession().WorldClient;
+                if (guid == null || worldClient == null)
+                    return;
+
                 var updateFields = GetSession().GameState.GetCachedObjectFieldsLegacy(guid);
                 if (updateFields == null)
                     return;
 
                 for (byte i = 0; i < 32; i++)
                 {
-                    var aura = GetSession().WorldClient.ReadAuraSlot(i, guid, updateFields);
+                    var aura = worldClient.ReadAuraSlot(i, guid, updateFields);
                     if (aura == null)
                         continue;
 

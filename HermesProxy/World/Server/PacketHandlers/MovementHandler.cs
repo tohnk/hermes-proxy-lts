@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -168,8 +168,12 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_MOVE_INIT_ACTIVE_MOVER_COMPLETE)]
         void HandleMoveInitActiveMoverComplete(InitActiveMoverComplete move)
         {
+            var playerGuid = GetSession().GameState.CurrentPlayerGuid;
+            if (playerGuid == null)
+                return;
+
             WorldPacket packet = new WorldPacket(Opcode.CMSG_SET_ACTIVE_MOVER);
-            packet.WriteGuid(GetSession().GameState.CurrentPlayerGuid.To64());
+            packet.WriteGuid(playerGuid.To64());
             SendPacketToServer(packet);
         }
 

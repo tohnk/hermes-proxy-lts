@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -627,9 +627,16 @@ namespace HermesProxy.World.Server.Packets
 
         public override void Read()
         {
-            SpellVisualKitIDs = new int[_worldPacket.ReadUInt32()];
+            uint count = _worldPacket.ReadUInt32();
             if (ModernVersion.AddedInVersion(9, 2, 0, 1, 14, 2, 2, 5, 3))
                 SequenceVariation = _worldPacket.ReadInt32();
+
+            const uint MaxVisualKits = 256;
+            uint maxReadable = (uint)(_worldPacket.GetRemainingBytes() / sizeof(int));
+            if (count > MaxVisualKits || count > maxReadable)
+                throw new System.IO.InvalidDataException($"MountSpecial SpellVisualKitIDs count {count} exceeds allowed limit.");
+
+            SpellVisualKitIDs = new int[count];
             for (var i = 0; i < SpellVisualKitIDs.Length; ++i)
                 SpellVisualKitIDs[i] = _worldPacket.ReadInt32();
         }

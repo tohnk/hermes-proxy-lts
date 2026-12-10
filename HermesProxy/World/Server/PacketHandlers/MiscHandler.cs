@@ -1,4 +1,4 @@
-﻿using Framework.Constants;
+using Framework.Constants;
 using Framework.Logging;
 using HermesProxy.Enums;
 using HermesProxy.World;
@@ -247,9 +247,15 @@ namespace HermesProxy.World.Server
         [PacketHandler(Opcode.CMSG_SET_DUNGEON_DIFFICULTY)]
         void HandleSetDungeonDifficulty(SetDungeonDifficulty difficulty)
         {
+            if (!Enum.IsDefined(typeof(DifficultyModern), (int)difficulty.DifficultyID) ||
+                !Enum.TryParse(((DifficultyModern)difficulty.DifficultyID).ToString(), out DifficultyLegacy legacyDifficulty))
+            {
+                Log.Print(LogType.Warn, $"Ignoring unknown dungeon difficulty {difficulty.DifficultyID}.");
+                return;
+            }
+
             WorldPacket packet = new WorldPacket(Opcode.MSG_SET_DUNGEON_DIFFICULTY);
-            uint dificultyId = (byte)Enum.Parse(typeof(DifficultyLegacy), ((DifficultyModern)difficulty.DifficultyID).ToString());
-            packet.WriteUInt32(dificultyId);
+            packet.WriteUInt32((byte)legacyDifficulty);
             SendPacketToServer(packet);
 
             // 2.4.3 server does not send response to same client on difficulty change
