@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using HermesProxy.World.Enums;
 
@@ -36,13 +36,14 @@ namespace HermesProxy.World
             { HighGuidTypeLegacy.Corpse, HighGuidType.Corpse },
         };
 
+        public static bool IsKnown(HighGuidTypeLegacy high) => HighLegacyToHighType.ContainsKey(high);
+
         public HighGuidLegacy(HighGuidTypeLegacy high)
         {
             this.high = high;
-            if (!HighLegacyToHighType.ContainsKey(high))
-                throw new ArgumentOutOfRangeException("0x" + high.ToString("X"));
-
-            highGuidType = HighLegacyToHighType[high];
+            highGuidType = HighLegacyToHighType.TryGetValue(high, out var mapped)
+                ? mapped
+                : HighGuidType.Invalid;
         }
     }
 
@@ -111,10 +112,9 @@ namespace HermesProxy.World
         public HighGuid703(byte high)
         {
             this.high = high;
-            if (!High703ToHighType.ContainsKey((HighGuidType703)high))
-                throw new ArgumentOutOfRangeException("0x" + high.ToString("X"));
-
-            highGuidType = High703ToHighType[(HighGuidType703)high];
+            highGuidType = High703ToHighType.TryGetValue((HighGuidType703)high, out var mapped)
+                ? mapped
+                : HighGuidType.Invalid;
         }
     }
 }

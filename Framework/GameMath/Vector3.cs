@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * Copyright (C) 2003-2004  Eran Kampf	eran@ekampf.com	http://www.ekampf.com
  * 
@@ -617,7 +617,7 @@ namespace Framework.GameMath
         /// <returns><see langword="true"/> if the two vectors are equal; otherwise, <see langword="false"/>.</returns>
         public static bool operator ==(Vector3 left, Vector3 right)
         {
-            return ValueType.Equals(left, right);
+            return (left.X == right.X) && (left.Y == right.Y) && (left.Z == right.Z);
         }
         /// <summary>
         /// Tests whether two specified vectors are not equal.
@@ -627,7 +627,7 @@ namespace Framework.GameMath
         /// <returns><see langword="true"/> if the two vectors are not equal; otherwise, <see langword="false"/>.</returns>
         public static bool operator !=(Vector3 left, Vector3 right)
         {
-            return !ValueType.Equals(left, right);
+            return !(left == right);
         }
 
         /// <summary>

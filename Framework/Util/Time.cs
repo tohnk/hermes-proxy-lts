@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -28,6 +28,7 @@ public static class Time
     public const int InMilliseconds = 1000;
 
     public static readonly DateTime ApplicationStartTime = DateTime.Now;
+    private static readonly long ApplicationStartTick = Environment.TickCount64;
 
     /// <summary>
     /// Gets the current Unix time.
@@ -66,29 +67,22 @@ public static class Time
     /// <returns>the system uptime in milliseconds</returns>
     public static uint GetSystemTime()
     {
-        return (uint)Environment.TickCount;
+        return unchecked((uint)Environment.TickCount64);
     }
 
     public static uint GetMSTime()
     {
-        return (uint)(DateTime.Now - ApplicationStartTime).ToMilliseconds();
+        return unchecked((uint)(Environment.TickCount64 - ApplicationStartTick));
     }
 
     public static uint GetMSTimeDiff(uint oldMSTime, uint newMSTime)
     {
-        if (oldMSTime > newMSTime)
-            return (0xFFFFFFFF - oldMSTime) + newMSTime;
-        else
-            return newMSTime - oldMSTime;
+        return unchecked(newMSTime - oldMSTime);
     }
 
     public static uint GetMSTimeDiffToNow(uint oldMSTime)
     {
-        var newMSTime = GetMSTime();
-        if (oldMSTime > newMSTime)
-            return (0xFFFFFFFF - oldMSTime) + newMSTime;
-        else
-            return newMSTime - oldMSTime;
+        return GetMSTimeDiff(oldMSTime, GetMSTime());
     }
 
     public static DateTime UnixTimeToDateTime(long unixTime)
@@ -189,19 +183,61 @@ public static class Time
 
     public static long GetUnixTimeFromPackedTime(uint packedDate)
     {
-        var time = new DateTime((int)((packedDate >> 24) & 0x1F) + 2000, (int)((packedDate >> 20) & 0xF) + 1, (int)((packedDate >> 14) & 0x3F) + 1, (int)(packedDate >> 6) & 0x1F, (int)(packedDate & 0x3F), 0);
-        return (uint)DateTimeToUnixTime(time);
+        if (packedDate == 0)
+            return 0;
+
+        int year = (int)((packedDate >> 24) & 0x1F) + 2000;
+        int month = (int)((packedDate >> 20) & 0xF) + 1;
+        int day = (int)((packedDate >> 14) & 0x3F) + 1;
+        int hour = (int)((packedDate >> 6) & 0x1F);
+        int minute = (int)(packedDate & 0x3F);
+
+        if (month < 1 || month > 12)
+            return 0;
+        if (day < 1 || day > DateTime.DaysInMonth(year, month))
+            return 0;
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59)
+            return 0;
+
+        var time = new DateTime(year, month, day, hour, minute, 0, DateTimeKind.Local);
+        if (TimeZoneInfo.Local.IsInvalidTime(time))
+        {
+            time = time.AddHours(1);
+            if (TimeZoneInfo.Local.IsInvalidTime(time))
+                return 0;
+        }
+
+        long unixTime = DateTimeToUnixTime(time);
+        return unixTime < 0 ? 0 : unixTime;
     }
 
     public static uint GetPackedTimeFromUnixTime(long unixTime)
     {
-        var now = UnixTimeToDateTime(unixTime);
-        return Convert.ToUInt32((now.Year - 2000) << 24 | (now.Month - 1) << 20 | (now.Day - 1) << 14 | (int)now.DayOfWeek << 11 | now.Hour << 6 | now.Minute);
+        if (unixTime <= 0)
+            return 0;
+
+        try
+        {
+            return GetPackedTimeFromDateTime(UnixTimeToDateTime(unixTime));
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return 0;
+        }
     }
 
     public static uint GetPackedTimeFromDateTime(DateTime now)
     {
-        return Convert.ToUInt32((now.Year - 2000) << 24 | (now.Month - 1) << 20 | (now.Day - 1) << 14 | (int)now.DayOfWeek << 11 | now.Hour << 6 | now.Minute);
+        if (now.Year < 2000)
+            return 0;
+
+        uint year = (uint)Math.Min(now.Year - 2000, 0x1F);
+        uint month = (uint)(now.Month - 1);
+        uint day = (uint)(now.Day - 1);
+        uint dow = (uint)now.DayOfWeek;
+        uint hour = (uint)now.Hour;
+        uint minute = (uint)now.Minute;
+        return (year << 24) | (month << 20) | (day << 14) | (dow << 11) | (hour << 6) | minute;
     }
 
     public static void Profile(string description, int iterations, Action func)

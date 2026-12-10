@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Security.Cryptography;
 
@@ -31,29 +31,19 @@ namespace Framework.Cryptography
 
         static byte[] SHA1Func(params byte[][] data)
         {
-            using (SHA1 alg = SHA1.Create())
+            ArgumentNullException.ThrowIfNull(data);
+
+            // Protocol-mandated legacy WoW SRP6 and auth proof use SHA-1.
+#pragma warning disable CA5350
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+#pragma warning restore CA5350
+            foreach (var buffer in data)
             {
-                return alg.ComputeHash(Combine(data));
-            }
-        }
-
-        static byte[] Combine(byte[][] buffers)
-        {
-            int length = 0;
-            foreach (var buffer in buffers)
-                length += buffer.Length;
-
-            byte[] result = new byte[length];
-
-            int position = 0;
-
-            foreach (var buffer in buffers)
-            {
-                Buffer.BlockCopy(buffer, 0, result, position, buffer.Length);
-                position += buffer.Length;
+                ArgumentNullException.ThrowIfNull(buffer);
+                hasher.AppendData(buffer);
             }
 
-            return result;
+            return hasher.GetHashAndReset();
         }
     }
 }

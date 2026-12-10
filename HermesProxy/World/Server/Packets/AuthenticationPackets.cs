@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -328,12 +328,12 @@ namespace HermesProxy.World.Server.Packets
                     break;
             }
 
-            Sha256 hash = new();
+            using Sha256 hash = new();
             hash.Process(whereBuffer.GetData(), (int)whereBuffer.GetSize());
             hash.Process((uint)Payload.Where.Type);
             hash.Finish(BitConverter.GetBytes(Payload.Port));
 
-            Payload.Signature = Enumerable.Reverse(RsaCrypt.RSA.SignHash(hash.Digest, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)).ToArray();
+            Payload.Signature = Enumerable.Reverse(RsaCrypt.SignHash(hash.Digest)).ToArray();
 
             _worldPacket.WriteBytes(Payload.Signature, (uint)Payload.Signature.Length);
             _worldPacket.WriteBytes(whereBuffer);
@@ -426,11 +426,11 @@ namespace HermesProxy.World.Server.Packets
 
         public override void Write()
         {
-            HmacSha256 hash = new(EncryptionKey);
+            using HmacSha256 hash = new(EncryptionKey);
             hash.Process(BitConverter.GetBytes(Enabled), 1);
             hash.Finish(EnableEncryptionSeed, 16);
 
-            _worldPacket.WriteBytes(Enumerable.Reverse(RsaCrypt.RSA.SignHash(hash.Digest, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)).ToArray());
+            _worldPacket.WriteBytes(Enumerable.Reverse(RsaCrypt.SignHash(hash.Digest)).ToArray());
             _worldPacket.WriteBit(Enabled);
             _worldPacket.FlushBits();
         }

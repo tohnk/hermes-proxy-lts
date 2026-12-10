@@ -1,4 +1,5 @@
-﻿using System;
+#nullable enable
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -6,7 +7,6 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
-using ThreadingState = System.Threading.ThreadState;
 
 namespace Framework.Logging
 {
@@ -30,7 +30,9 @@ namespace Framework.Logging
 
     public static class Log
     {
-        static Dictionary<LogType, (ConsoleColor Color, string Type)> LogToColorType = new()
+        private const int MaxLogQueueSize = 4096;
+
+        static readonly Dictionary<LogType, (ConsoleColor Color, string Type)> LogToColorType = new()
         {
             { LogType.Debug,    (ConsoleColor.DarkBlue, " Debug   ") },
             { LogType.Server,   (ConsoleColor.Blue,     " Server  ") },
@@ -38,87 +40,169 @@ namespace Framework.Logging
             { LogType.Error,    (ConsoleColor.Red,      " Error   ") },
             { LogType.Warn,     (ConsoleColor.Yellow,   " Warning ") },
             { LogType.Storage,  (ConsoleColor.Cyan,     " Storage ") },
-        }; 
+        };
 
-        static BlockingCollection<(LogType Type, string Message)> logQueue = new();
+        static readonly BlockingCollection<(LogType Type, string Message)> logQueue = new(MaxLogQueueSize);
+        static readonly object _startLock = new();
+        static readonly object _consoleLock = new();
         private static Thread? _logOutputThread = null;
-        public static bool IsLogging => _logOutputThread != null && !logQueue.IsCompleted;
+        private static volatile bool _debugLogEnabled;
+        private static long _droppedMessages;
 
-        public static bool DebugLogEnabled { get; set; }
-        
+        public static bool IsLogging => Volatile.Read(ref _logOutputThread) != null && !logQueue.IsCompleted;
+        public static long DroppedMessages => Interlocked.Read(ref _droppedMessages);
+
+        public static bool DebugLogEnabled
+        {
+            get => _debugLogEnabled;
+            set => _debugLogEnabled = value;
+        }
+
         /// <summary>
         /// Start the logging Thread and take logs out of the <see cref="BlockingCollection{T}"/>
         /// </summary>
         public static void Start()
         {
-            if (_logOutputThread == null)
+            lock (_startLock)
             {
-                _logOutputThread = new Thread(() =>
+                if (_logOutputThread == null)
                 {
-                    foreach (var msg in logQueue.GetConsumingEnumerable())
+                    var thread = new Thread(() =>
                     {
-                        PrintInternalDirectly(msg.Type, msg.Message);
-                    }
-                });
+                        foreach (var msg in logQueue.GetConsumingEnumerable())
+                        {
+                            try
+                            {
+                                PrintInternalDirectly(msg.Type, msg.Message);
+                            }
+                            catch
+                            {
+                                // Never crash the proxy process due to broken stdout/console I/O.
+                            }
+                        }
+                    });
 
-                _logOutputThread.IsBackground = true;
-                _logOutputThread.Start();
+                    thread.IsBackground = true;
+                    thread.Start();
+                    _logOutputThread = thread;
+                }
             }
         }
 
         private static void PrintInternalDirectly(LogType type, string text)
         {
-            if (type == LogType.Debug && !DebugLogEnabled)
+            if (type == LogType.Debug && !_debugLogEnabled)
                 return;
-#if DEBUG
-            Console.Write($"{DateTime.Now:HH:mm:ss.ff} | "); // This function is directly called in DEBUG, so our timesstamps can also be a more precise
-#else
-            Console.Write($"{DateTime.Now:HH:mm:ss} | ");
-#endif
-            Console.ForegroundColor = LogToColorType[type].Color;
-            Console.Write($"{LogToColorType[type].Type}");
-            Console.ResetColor();
 
-            Console.WriteLine($"| {text}");
+            if (!LogToColorType.TryGetValue(type, out var style))
+                style = (ConsoleColor.Gray, " Unknown ");
+
+            lock (_consoleLock)
+            {
+#if DEBUG
+                Console.Write($"{DateTime.Now:HH:mm:ss.ff} | "); // This function is directly called in DEBUG, so our timesstamps can also be a more precise
+#else
+                Console.Write($"{DateTime.Now:HH:mm:ss} | ");
+#endif
+                Console.ForegroundColor = style.Color;
+                Console.Write(style.Type);
+                Console.ResetColor();
+
+                Console.WriteLine($"| {text}");
+            }
         }
 
-        public static void Print(LogType type, object text, [CallerMemberName] string method = "", [CallerFilePath] string path = "")
+        internal static string SanitizeMessage(string? raw)
         {
-            string formattedText = $"{FormatCaller(method, path)} | {text}";
+            if (string.IsNullOrEmpty(raw))
+                return string.Empty;
+
+            bool needsSanitization = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F))
+                {
+                    needsSanitization = true;
+                    break;
+                }
+            }
+
+            if (!needsSanitization)
+                return raw;
+
+            var sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '\r')
+                    sb.Append("\\r");
+                else if (c == '\n')
+                    sb.Append("\\n");
+                else if (c == '\t')
+                    sb.Append(' ');
+                else if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F))
+                    sb.Append($"\\x{(int)c:X2}");
+                else
+                    sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        public static void Print(LogType type, object? text, [CallerMemberName] string method = "", [CallerFilePath] string path = "")
+        {
+            if (type == LogType.Debug && !_debugLogEnabled)
+                return;
+
+            string safeText = SanitizeMessage(text?.ToString());
+            string formattedText = $"{FormatCaller(method, path)} | {safeText}";
 #if DEBUG
             // Fastpath when using breakpoints we want to see the log results immediately
             if (Debugger.IsAttached)
             {
-                lock (logQueue)
+                try
                 {
                     PrintInternalDirectly(type, formattedText);
+                }
+                catch
+                {
+                    // Ignore console output failures.
                 }
                 return;
             }
 #endif
-            logQueue.Add((type, formattedText));
+            if (!logQueue.TryAdd((type, formattedText)))
+                Interlocked.Increment(ref _droppedMessages);
         }
 
-        public static void PrintNet(LogType type, LogNetDir netDirection, object text, [CallerMemberName] string method = "", [CallerFilePath] string path = "")
+        public static void PrintNet(LogType type, LogNetDir netDirection, object? text, [CallerMemberName] string method = "", [CallerFilePath] string path = "")
         {
+            if (type == LogType.Debug && !_debugLogEnabled)
+                return;
+
             string directionText = netDirection switch
             {
                 LogNetDir.C2P => "C>P S",
                 LogNetDir.P2S => "C P>S",
                 LogNetDir.S2P => "C P<S",
                 LogNetDir.P2C => "C<P S",
+                _ => "?????",
             };
             Print(type, $"{directionText} | {text}", method, path);
         }
 
-        public static void outException(Exception err, [CallerMemberName] string method = "", [CallerFilePath] string path = "")
+        public static void outException(Exception? err, [CallerMemberName] string method = "", [CallerFilePath] string path = "")
         {
-            Print(LogType.Error, err.ToString(), method, path);
+            if (err == null)
+                return;
+
+            foreach (var line in err.ToString().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
+                Print(LogType.Error, line, method, path);
         }
 
         private static string FormatCaller(string method, string path)
         {
-            var fileName = Path.GetFileNameWithoutExtension(path);
+            var fileName = Path.GetFileNameWithoutExtension(path) ?? string.Empty;
             return fileName.PadRight(15, ' ');
         }
     }

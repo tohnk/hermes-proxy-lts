@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -15,14 +15,38 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 using System;
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 
 public class RandomHelper
 {
-    private static readonly Random rand;
-
-    static RandomHelper()
+    private static uint NextUInt32()
     {
-        rand = new Random();
+        Span<byte> buf = stackalloc byte[4];
+        RandomNumberGenerator.Fill(buf);
+        return BinaryPrimitives.ReadUInt32LittleEndian(buf);
+    }
+
+    private static ulong NextUInt64()
+    {
+        Span<byte> buf = stackalloc byte[8];
+        RandomNumberGenerator.Fill(buf);
+        return BinaryPrimitives.ReadUInt64LittleEndian(buf);
+    }
+
+    private static uint NextUInt32Bounded(ulong exclusiveRange)
+    {
+        if (exclusiveRange <= 1)
+            return 0;
+
+        ulong limit = ulong.MaxValue - (ulong.MaxValue % exclusiveRange);
+        ulong sample;
+        do
+        {
+            sample = NextUInt64();
+        } while (sample >= limit);
+
+        return (uint)(sample % exclusiveRange);
     }
 
     /// <summary>
@@ -31,7 +55,7 @@ public class RandomHelper
     /// <returns></returns>
     public static double NextDouble()
     {
-        return rand.NextDouble();
+        return (NextUInt64() >> 11) * (1.0 / (1UL << 53));
     }
 
     /// <summary>
@@ -40,7 +64,7 @@ public class RandomHelper
     /// <returns></returns>
     public static uint Rand32()
     {
-        return (uint)rand.Next();
+        return NextUInt32();
     }
 
     /// <summary>
@@ -50,7 +74,13 @@ public class RandomHelper
     /// <returns></returns>
     public static uint Rand32(dynamic maxValue)
     {
-        return (uint)rand.Next(maxValue);
+        long max = Convert.ToInt64(maxValue);
+        if (max <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxValue), "maxValue must be positive.");
+        if (max > (long)uint.MaxValue + 1)
+            max = (long)uint.MaxValue + 1;
+
+        return NextUInt32Bounded((ulong)max);
     }
 
     /// <summary>
@@ -61,16 +91,30 @@ public class RandomHelper
     /// <returns></returns>
     public static int IRand(int minValue, int maxValue)
     {
-        return rand.Next(minValue, maxValue);
+        if (minValue > maxValue)
+            throw new ArgumentOutOfRangeException(nameof(minValue), "minValue must be <= maxValue.");
+        if (minValue == maxValue)
+            return minValue;
+
+        return RandomNumberGenerator.GetInt32(minValue, maxValue);
     }
+
     public static uint URand(dynamic minValue, dynamic maxValue)
     {
-        return (uint)rand.Next(Convert.ToInt32(minValue), Convert.ToInt32(maxValue));
+        long min = Convert.ToInt64(minValue);
+        long max = Convert.ToInt64(maxValue);
+        if (min < 0 || max < min || max > (long)uint.MaxValue + 1)
+            throw new ArgumentOutOfRangeException(nameof(maxValue), "Range must satisfy 0 <= minValue <= maxValue <= uint.MaxValue + 1.");
+        if (min == max)
+            return (uint)min;
+
+        return (uint)((ulong)min + NextUInt32Bounded((ulong)(max - min)));
     }
+
     public static float FRand(float min, float max)
     {
         Cypher.Assert(max >= min);
-        return (float)(rand.NextDouble() * (max - min) + min);
+        return (float)(NextDouble() * (max - min) + min);
     }
 
     /// <summary>
@@ -85,7 +129,7 @@ public class RandomHelper
 
     public static double randChance()
     {
-        return rand.NextDouble() * 100.0;
+        return NextDouble() * 100.0;
     }
 
     /// <summary>
@@ -94,13 +138,18 @@ public class RandomHelper
     /// <param name="buffer"></param>
     public static void NextBytes(byte[] buffer)
     {
-        rand.NextBytes(buffer);
+        if (buffer == null)
+            throw new ArgumentNullException(nameof(buffer));
+
+        RandomNumberGenerator.Fill(buffer);
     }
 
     public static T RAND<T>(params T[] args)
     {
-        int randIndex = IRand(0, args.Length - 1);
+        if (args == null || args.Length == 0)
+            throw new ArgumentException("At least one element is required.", nameof(args));
 
+        int randIndex = RandomNumberGenerator.GetInt32(0, args.Length);
         return args[randIndex];
     }
 }

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -54,7 +54,7 @@ namespace Framework.Collections
 
         public IEnumerator GetEnumerator()
         {
-            return _str.GetEnumerator();
+            return (_str ?? Array.Empty<string>()).GetEnumerator();
         }
 
         public bool IsEmpty()

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -112,25 +112,24 @@ namespace Framework.IO
         public string ReadCString()
         {
             ResetBitPos();
-            StringBuilder tmpString = new StringBuilder();
-            char tmpChar = readStream.ReadChar();
-            char tmpEndChar = Convert.ToChar(Encoding.UTF8.GetString(new byte[] { 0 }));
-
-            while (tmpChar != tmpEndChar)
+            var bytes = new System.Collections.Generic.List<byte>();
+            while (true)
             {
-                tmpString.Append(tmpChar);
-                tmpChar = readStream.ReadChar();
+                byte b = readStream.ReadByte();
+                if (b == 0)
+                    break;
+                bytes.Add(b);
             }
 
-            return tmpString.ToString();
+            return Encoding.UTF8.GetString(bytes.ToArray());
         }
 
         public string ReadString(uint length)
         {
+            ResetBitPos();
             if (length == 0)
                 return "";
 
-            ResetBitPos();
             return Encoding.UTF8.GetString(ReadBytes(length));
         }
 
@@ -143,18 +142,36 @@ namespace Framework.IO
         public byte[] ReadBytes(uint count)
         {
             ResetBitPos();
-            return readStream.ReadBytes((int)count);
+            if (count == 0)
+                return Array.Empty<byte>();
+
+            Stream stream = readStream.BaseStream;
+            long remaining = stream.Length - stream.Position;
+            if (count > int.MaxValue || count > remaining)
+                throw new EndOfStreamException($"Attempted to read {count} bytes with {Math.Max(0, remaining)} remaining.");
+
+            byte[] result = readStream.ReadBytes((int)count);
+            if (result.Length < (int)count)
+                throw new EndOfStreamException($"Expected {count} bytes, read {result.Length}.");
+
+            return result;
         }
 
         public void Skip(int count)
         {
             ResetBitPos();
-            readStream.BaseStream.Position += count;
+            Stream stream = readStream.BaseStream;
+            long newPos = stream.Position + count;
+            if (newPos < 0 || newPos > stream.Length)
+                throw new EndOfStreamException($"Cannot skip {count} bytes from position {stream.Position} in stream of length {stream.Length}.");
+
+            stream.Position = newPos;
         }
 
         public bool CanRead()
         {
-            return GetCurrentStream().Position != GetCurrentStream().Length;
+            Stream stream = GetCurrentStream();
+            return stream.Position < stream.Length;
         }
 
         public uint ReadPackedTime()
@@ -169,7 +186,11 @@ namespace Framework.IO
 
         public DateTime ReadTime64()
         {
-            return DateTimeOffset.FromUnixTimeSeconds((int)ReadUInt64()).DateTime;
+            long seconds = unchecked((long)ReadUInt64());
+            if (seconds < DateTimeOffset.MinValue.ToUnixTimeSeconds() || seconds > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+                return DateTime.UnixEpoch;
+
+            return DateTimeOffset.FromUnixTimeSeconds(seconds).DateTime;
         }
 
         public Vector2 ReadVector2()
@@ -240,11 +261,19 @@ namespace Framework.IO
 
         public T ReadBits<T>(int bitCount)
         {
-            int value = 0;
+            if (bitCount < 0 || bitCount > 32)
+                throw new ArgumentOutOfRangeException(nameof(bitCount), "Bit count must be between 0 and 32.");
+
+            uint value = 0;
 
             for (var i = bitCount - 1; i >= 0; --i)
                 if (HasBit())
-                    value |= (1 << i);
+                    value |= (1u << i);
+
+            if (typeof(T) == typeof(int))
+                return (T)(object)unchecked((int)value);
+            if (typeof(T) == typeof(uint))
+                return (T)(object)value;
 
             return (T)Convert.ChangeType(value, typeof(T));
         }
@@ -335,6 +364,7 @@ namespace Framework.IO
 
         public void WriteString(string str)
         {
+            FlushBits();
             if (str.IsEmpty())
                 return;
 
@@ -350,6 +380,10 @@ namespace Framework.IO
 
         public void WriteBytes(byte[] data, uint count)
         {
+            ArgumentNullException.ThrowIfNull(data);
+            if (count > (uint)data.Length)
+                throw new ArgumentOutOfRangeException(nameof(count));
+
             FlushBits();
             writeStream.Write(data, 0, (int)count);
         }
@@ -382,10 +416,19 @@ namespace Framework.IO
 
         public void WritePackXYZ(Vector3 pos)
         {
+            static uint PackAxis(float value, uint mask)
+            {
+                if (!float.IsFinite(value))
+                    return 0u;
+
+                int quantized = (int)Math.Clamp(value / 0.25f, -1048576.0f, 1048575.0f);
+                return unchecked((uint)quantized) & mask;
+            }
+
             uint packed = 0;
-            packed |= ((uint)(pos.X / 0.25f) & 0x7FF);
-            packed |= ((uint)(pos.Y / 0.25f) & 0x7FF) << 11;
-            packed |= ((uint)(pos.Z / 0.25f) & 0x3FF) << 22;
+            packed |= PackAxis(pos.X, 0x7FFu);
+            packed |= PackAxis(pos.Y, 0x7FFu) << 11;
+            packed |= PackAxis(pos.Z, 0x3FFu) << 22;
             WriteUInt32(packed);
         }
 
@@ -408,8 +451,15 @@ namespace Framework.IO
 
         public void WriteBits(object bit, int count)
         {
+            if (count < 0 || count > 32)
+                throw new ArgumentOutOfRangeException(nameof(count), "Bit count must be between 0 and 32.");
+
+            uint raw = bit is sbyte or short or int or long
+                ? unchecked((uint)Convert.ToInt64(bit))
+                : Convert.ToUInt32(bit);
+
             for (int i = count - 1; i >= 0; --i)
-                WriteBit(((Convert.ToUInt32(bit) >> i) & 1) != 0);
+                WriteBit(((raw >> i) & 1) != 0);
         }
 
         public void WritePackedTime(long time)
@@ -441,7 +491,7 @@ namespace Framework.IO
 
         public void FlushBits()
         {
-            if (_bitPosition == 8)
+            if (writeStream == null || _bitPosition == 8)
                 return;
 
             writeStream.Write(BitValue);
@@ -468,28 +518,35 @@ namespace Framework.IO
         public byte[] ReadToEnd()
         {
             Stream stream = GetCurrentStream();
-            var length = (uint)(stream.Length - stream.Position);
-            return ReadBytes(length);
+            long remaining = stream.Length - stream.Position;
+            if (remaining <= 0)
+            {
+                ResetBitPos();
+                return Array.Empty<byte>();
+            }
+
+            return ReadBytes((uint)remaining);
         }
 
         public byte[] GetData()
         {
+            if (writeStream != null)
+                FlushBits();
+
             Stream stream = GetCurrentStream();
 
             var data = new byte[stream.Length];
 
             long pos = stream.Position;
             stream.Seek(0, SeekOrigin.Begin);
-            for (int i = 0; i < data.Length; i++)
-                data[i] = (byte)stream.ReadByte();
-
+            stream.ReadExactly(data);
             stream.Seek(pos, SeekOrigin.Begin);
             return data;
         }
 
         public uint GetSize()
         {
-            return (uint)GetCurrentStream().Length;
+            return (uint)GetCurrentStream().Length + (writeStream != null && HasUnfinishedBitPack() ? 1u : 0u);
         }
 
         public Stream GetCurrentStream()

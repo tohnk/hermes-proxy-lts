@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -55,26 +55,71 @@ namespace System.Collections.Generic
         /// <returns>The value (if any).</returns>
         public static TValue LookupByKey<TKey, TValue>(this IDictionary<TKey, TValue> dict, object key)
         {
-            TValue val;
-            TKey newkey = (TKey)Convert.ChangeType(key, typeof(TKey));
-            return dict.TryGetValue(newkey, out val) ? val : default;
+            if (dict == null || key == null)
+                return default;
+
+            TKey newkey;
+            if (key is TKey directKey)
+            {
+                newkey = directKey;
+            }
+            else
+            {
+                try
+                {
+                    newkey = (TKey)Convert.ChangeType(key, typeof(TKey));
+                }
+                catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException or ArgumentException)
+                {
+                    return default;
+                }
+            }
+
+            if (newkey == null)
+                return default;
+
+            return dict.TryGetValue(newkey, out TValue val) ? val : default;
         }
         public static TValue LookupByKey<TKey, TValue>(this IDictionary<TKey, TValue> dict, TKey key)
         {
-            TValue val;
-            return dict.TryGetValue(key, out val) ? val : default;
+            if (dict == null || key == null)
+                return default;
+
+            return dict.TryGetValue(key, out TValue val) ? val : default;
         }
         public static KeyValuePair<TKey, TValue> Find<TKey, TValue>(this IDictionary<TKey, TValue> dict, TKey key)
         {
-            if (!dict.ContainsKey(key))
+            if (dict == null || key == null || !dict.TryGetValue(key, out TValue val))
                 return default;
 
-            return new KeyValuePair<TKey, TValue>(key, dict[key]);
+            return new KeyValuePair<TKey, TValue>(key, val);
         }
 
         public static bool ContainsKey<TKey, TValue>(this IDictionary<TKey, TValue> dict, object key)
         {
-            TKey newkey = (TKey)Convert.ChangeType(key, typeof(TKey));
+            if (dict == null || key == null)
+                return false;
+
+            TKey newkey;
+            if (key is TKey directKey)
+            {
+                newkey = directKey;
+            }
+            else
+            {
+                try
+                {
+                    newkey = (TKey)Convert.ChangeType(key, typeof(TKey));
+                }
+                catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException or ArgumentException)
+                {
+                    return false;
+                }
+            }
+
+            if (newkey == null)
+                return false;
+
             return dict.ContainsKey(newkey);
         }
 

@@ -1,4 +1,4 @@
-﻿using BNetServer.Networking;
+using BNetServer.Networking;
 using Framework.Logging;
 using Framework.Networking;
 using HermesProxy.World;
@@ -65,15 +65,9 @@ namespace HermesProxy
             Log.DebugLogEnabled = Settings.DebugOutput;
             Log.Print(LogType.Debug, "Debug logging enabled");
 
-            if (!AesGcm.IsSupported)
+            if (!Framework.Cryptography.WorldCrypt.IsSupported)
             {
-                Log.Print(LogType.Error, "AesGcm is not supported on your platform");
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                {
-                    Log.Print(LogType.Error, "Since you are on MacOS, you can install openssl@3 via homebrew");
-                    Log.Print(LogType.Error, "Run this:      brew install openssl@3");
-                    Log.Print(LogType.Error, "Start Hermes:  DYLD_LIBRARY_PATH=/opt/homebrew/opt/openssl@3/lib ./HermesProxy");
-                }
+                Log.Print(LogType.Error, "WorldCrypt (12-byte tag AES-GCM) is not supported on your platform");
                 return;
             }
 

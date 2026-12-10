@@ -10,6 +10,7 @@
   <ItemGroup>
     <PackageReference Include="Google.Protobuf" Version="3.11.4" />
     <PackageReference Include="System.Configuration.ConfigurationManager" Version="10.0.15" />
+    <InternalsVisibleTo Include="HermesProxy.Tests" />
   </ItemGroup>
 
 </Project>

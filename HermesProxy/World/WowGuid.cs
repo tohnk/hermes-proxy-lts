@@ -1,4 +1,4 @@
-﻿using Framework;
+using Framework;
 using HermesProxy.World.Enums;
 using Framework.Logging;
 
@@ -139,12 +139,15 @@ namespace HermesProxy.World
 
         public bool Equals(WowGuid other)
         {
+            if (other is null || GetType() != other.GetType())
+                return false;
+
             return other.Low == Low && other.High == High;
         }
 
         public override int GetHashCode()
         {
-            return new { Low, High }.GetHashCode();
+            return System.HashCode.Combine(GetType(), Low, High);
         }
 
         public bool IsEmpty()
@@ -159,7 +162,7 @@ namespace HermesProxy.World
     public class WowGuid128 : WowGuid
     {
         private const ulong UNKNOWN_TMP_GUID_START = 10_000_000_000;
-        private static ulong _nextUnknownTmpGuid = UNKNOWN_TMP_GUID_START;
+        private static long _nextUnknownTmpGuid = (long)UNKNOWN_TMP_GUID_START;
 
         public static WowGuid128 Empty = new WowGuid128();
 
@@ -251,7 +254,8 @@ namespace HermesProxy.World
 
         public static WowGuid128 CreateUnknownPlayerGuid()
         {
-            return Create(HighGuidType703.Player, _nextUnknownTmpGuid++);
+            ulong next = (ulong)System.Threading.Interlocked.Increment(ref _nextUnknownTmpGuid) - 1;
+            return Create(HighGuidType703.Player, next);
         }
 
         public static bool IsUnknownPlayerGuid(WowGuid128 playerGuid)
@@ -265,14 +269,14 @@ namespace HermesProxy.World
         }
         static WowGuid128 TransportCreate(ulong counter, uint entry)
         {
-            return new WowGuid128((ulong)HighGuidType703.Transport << 58 | (counter << 38) | entry, 0);
+            return new WowGuid128(((ulong)HighGuidType703.Transport << 58) | ((counter & 0xFFFFFul) << 38) | entry, 0);
         }
         static WowGuid128 RealmSpecificCreate(HighGuidType703 type, ulong counter)
         {
             if (type == HighGuidType703.Transport)
-                return new WowGuid128((ulong)type << 58 | (counter << 38), 0);
+                return new WowGuid128(((ulong)type << 58) | ((counter & 0xFFFFFul) << 38), 0);
             else
-                return new WowGuid128((ulong)type << 58 | (ulong)1 /*realmId*/ << 42, counter);
+                return new WowGuid128(((ulong)type << 58) | ((ulong)1 /*realmId*/ << 42), counter);
         }
         static WowGuid128 MapSpecificCreate(HighGuidType703 type, byte subType, ushort mapId, uint serverId, uint entry, ulong counter)
         {
@@ -376,7 +380,8 @@ namespace HermesProxy.World
 
         public WowGuid64(HighGuidTypeLegacy hi, uint entry, uint counter)
         {
-            Low = counter != 0 ? (ulong)counter | ((ulong)entry << 24) | ((ulong)hi << 48) : 0;
+            ulong maskedCounter = counter & 0x00FFFFFFul;
+            Low = maskedCounter != 0 ? maskedCounter | (((ulong)entry & 0x00FFFFFFul) << 24) | ((ulong)hi << 48) : 0;
             HighGuid = new HighGuidLegacy(GetHighGuidTypeLegacy());
         }
 
@@ -410,7 +415,10 @@ namespace HermesProxy.World
                 case HighGuidType.Corpse:
                     return new WowGuid64(HighGuidTypeLegacy.Corpse, guid.GetEntry(), (uint)guid.GetCounter());
                 case HighGuidType.LootObject:
-                    return new WowGuid64((HighGuidTypeLegacy)guid.GetServerId(), guid.GetEntry(), (uint)guid.GetCounter());
+                    var legacyType = (HighGuidTypeLegacy)guid.GetServerId();
+                    if (!HighGuidLegacy.IsKnown(legacyType) || legacyType == HighGuidTypeLegacy.None)
+                        return WowGuid64.Empty;
+                    return new WowGuid64(legacyType, guid.GetEntry(), (uint)guid.GetCounter());
             }
             return WowGuid64.Empty;
         }

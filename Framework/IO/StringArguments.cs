@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -36,9 +36,19 @@ namespace Framework.IO
 
         public void MoveToNextChar(char c)
         {
-            for (var i = activeposition; i < activestring.Length; ++i)
+            if (activestring == null)
+                return;
+
+            int start = Math.Max(0, activeposition);
+            for (int i = start; i < activestring.Length; ++i)
+            {
                 if (activestring[i] == c)
-                    break;
+                {
+                    activeposition = i;
+                    return;
+                }
+            }
+            activeposition = activestring.Length;
         }
 
         public string NextString(string delimiters = " ")
@@ -207,8 +217,14 @@ namespace Framework.IO
 
         public void AlignToNextChar()
         {
-            while (activeposition < activestring.Length && activestring[activeposition] != ' ')            
-                activeposition++;            
+            if (activestring == null)
+                return;
+
+            if (activeposition < 0)
+                activeposition = 0;
+
+            while (activeposition < activestring.Length && activestring[activeposition] != ' ')
+                activeposition++;
         }
 
         public char this[int index]

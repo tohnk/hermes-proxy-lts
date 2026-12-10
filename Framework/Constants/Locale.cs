@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -27,7 +27,18 @@ namespace Framework.Constants
     {
         public static bool IsValidLocale(Locale locale)
         {
-            return locale < Locale.Total && locale != Locale.None;
+            return locale >= Locale.enUS && locale < Locale.Total && locale != Locale.None;
         }
-    }  
+
+        public static bool IsValidLocale(string locale)
+        {
+            if (string.IsNullOrEmpty(locale) || locale.Length != 4)
+                return false;
+
+            if (!Enum.TryParse<Locale>(locale, ignoreCase: false, out Locale parsed))
+                return false;
+
+            return IsValidLocale(parsed) && string.Equals(parsed.ToString(), locale, StringComparison.Ordinal);
+        }
+    }
 }

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2012-2020 CypherCore <http://github.com/CypherCore>
  * Copyright (C) 2003-2004  Eran Kampf	eran@ekampf.com	http://www.ekampf.com
  * 
@@ -71,9 +71,9 @@ namespace Framework.GameMath
             _y = (((packed << 22) >> 32) >> 11) * (1.0f / 1048576.0f);
             _z = (packed << 43 >> 43) * (1.0f / 1048576.0f);
 
-            _w = _x * _x + _y * _y + _z * _z;
-            if (Math.Abs(_w - 1.0f) >= (1 / 1048576.0f))
-                _w = (float)Math.Sqrt(1.0f - _w);
+            float normSq = _x * _x + _y * _y + _z * _z;
+            if (normSq < 1.0f - (1.0f / 1048576.0f))
+                _w = (float)Math.Sqrt(1.0f - normSq);
             else
                 _w = 0.0f;
         }
@@ -517,26 +517,27 @@ namespace Framework.GameMath
         {
             var angles = new EulerAngles();
 
-            // roll / x
-            double sinr_cosp = 2 * (W * X + Y * Z);
-            double cosr_cosp = 1 - 2 * (X * X + Y * Y);
-            angles.Roll = (float)Math.Atan2(sinr_cosp, cosr_cosp);
-
             // pitch / y
-            double sinp = 2 * (W * Y - Z * X);
-            if (Math.Abs(sinp) >= 1)
+            double sinp = 2.0 * ((double)W * Y - (double)Z * X);
+            if (Math.Abs(sinp) >= 1.0 - 1e-6)
             {
-                angles.Pitch = (float)Math.CopySign(Math.PI / 2, sinp);
+                angles.Roll = 0.0;
+                angles.Pitch = Math.CopySign(Math.PI / 2.0, sinp);
+                angles.Yaw = 2.0 * Math.Atan2(Z, W);
+                return angles;
             }
-            else
-            {
-                angles.Yaw = (float)Math.Asin(sinp);
-            }
+
+            angles.Pitch = Math.Asin(sinp);
+
+            // roll / x
+            double sinr_cosp = 2.0 * ((double)W * X + (double)Y * Z);
+            double cosr_cosp = 1.0 - 2.0 * ((double)X * X + (double)Y * Y);
+            angles.Roll = Math.Atan2(sinr_cosp, cosr_cosp);
 
             // yaw / z
-            double siny_cosp = 2 * (W * Z + X * Y);
-            double cosy_cosp = 1 - 2 * (Y * Y + Z * Z);
-            angles.Yaw = (float)Math.Atan2(siny_cosp, cosy_cosp);
+            double siny_cosp = 2.0 * ((double)W * Z + (double)X * Y);
+            double cosy_cosp = 1.0 - 2.0 * ((double)Y * Y + (double)Z * Z);
+            angles.Yaw = Math.Atan2(siny_cosp, cosy_cosp);
 
             return angles;
         }
@@ -727,7 +728,7 @@ namespace Framework.GameMath
         /// <returns><see langword="true"/> if the two quaternions are equal; otherwise, <see langword="false"/>.</returns>
         public static bool operator ==(Quaternion left, Quaternion right)
         {
-            return ValueType.Equals(left, right);
+            return (left._w == right._w) && (left._x == right._x) && (left._y == right._y) && (left._z == right._z);
         }
         /// <summary>
         /// Tests whether two specified quaternions are not equal.
@@ -737,7 +738,7 @@ namespace Framework.GameMath
         /// <returns><see langword="true"/> if the two quaternions are not equal; otherwise, <see langword="false"/>.</returns>
         public static bool operator !=(Quaternion left, Quaternion right)
         {
-            return !ValueType.Equals(left, right);
+            return !(left == right);
         }
         #endregion
 
